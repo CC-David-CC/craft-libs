@@ -31,7 +31,7 @@ jobs:
       RUSTFLAGS: --cfg craft_pdf_unicode_fixtures
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@v7.0.1
@@ -39,7 +39,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-pdf
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -61,14 +61,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@v7.0.1
       - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: stable
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-pdf-backends
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -81,7 +81,7 @@ jobs:
       CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@v7.0.1
@@ -89,7 +89,7 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-pdf-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -111,7 +111,7 @@ jobs:
       - name: Install the matching WASM test runner
         # A prebuilt, checksum-verified binary instead of building it from source on every run.
         # A version the pinned action does not list yet falls back to `cargo install --locked`.
-        uses: step-security/taiki-e-install-action@v2.87.32
+        uses: step-security/taiki-e-install-action@v2.90.11
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
           fallback: cargo-install
@@ -122,7 +122,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@v7.0.1
@@ -130,7 +130,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-plate-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
