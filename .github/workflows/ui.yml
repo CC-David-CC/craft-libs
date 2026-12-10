@@ -44,7 +44,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-ui
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -67,7 +67,7 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-ui-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}

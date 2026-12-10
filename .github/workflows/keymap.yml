@@ -44,7 +44,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-keymap-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -87,7 +87,7 @@ jobs:
       - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: stable
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-keymap-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -108,7 +108,7 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: step-security/rust-cache@v2.9.2
+      - uses: step-security/rust-cache@v2.9.3
         with:
           key: craft-keymap-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
