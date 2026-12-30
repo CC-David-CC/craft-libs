@@ -1,4 +1,5 @@
-//! Synthetic HEIF files for tests (feature `testdata`): lossless, so every decoded sample is known.
+//! Synthetic HEIF files for tests (feature `test-support`, or its former name `testdata`): lossless,
+//! so every decoded sample is known.
 //!
 //! Each coded picture is one 32 × 32 coding tree unit stored as PCM samples (H.265 7.3.8.7):
 //! the bitstream carries the YCbCr values verbatim, so the decoder's HEVC stage reproduces them
@@ -47,11 +48,41 @@ pub struct Spec<'a> {
     pub thumbnail: Option<Sampler<'a>>,
     /// Auxiliary images of these types the decoder must ignore (HDR gain map, depth…).
     pub ignored_aux: Vec<&'static str>,
+    /// A stereo pair (a spatial photo): a second image of the same size and samples (the
+    /// right eye) and a `grpl` box with a `ster` entity group naming the primary image (left) and it.
+    pub stereo: bool,
+    /// When nonzero, the alpha image is instead a grid of `n` × `n` references to one alpha tile
+    /// (a hostile file when `n` is large: a few bytes ask for thousands of cells).
+    pub alpha_tile_repeats: u8,
+    /// When nonzero, a thumbnail that is a grid of `n` × `n` references to one tile, written
+    /// after any `thumbnail` item (a hostile file, as with `alpha_tile_repeats`).
+    pub thumbnail_tile_repeats: u8,
+    /// When nonzero, a VPS of this many bytes (at least two) in every `hvcC`, before the real one that
+    /// replaces it.
+    pub hvcc_padding: u16,
+    /// Items (by ID) that list the file's last property of this type so many times more, before
+    /// their own properties.
+    pub relisted: Vec<(u16, &'static [u8; 4], usize)>,
 }
 
 impl<'a> Spec<'a> {
     pub fn new(width: u32, height: u32, sample: Sampler<'a>) -> Spec<'a> {
-        Spec { width, height, bit_depth: 8, sample, props: Vec::new(), exif: None, alpha: None, thumbnail: None, ignored_aux: Vec::new() }
+        Spec {
+            width,
+            height,
+            bit_depth: 8,
+            sample,
+            props: Vec::new(),
+            exif: None,
+            alpha: None,
+            thumbnail: None,
+            ignored_aux: Vec::new(),
+            stereo: false,
+            alpha_tile_repeats: 0,
+            thumbnail_tile_repeats: 0,
+            hvcc_padding: 0,
+            relisted: Vec::new(),
+        }
     }
 }
 
@@ -378,6 +409,10 @@ struct File {
     items: Vec<Item>,
     props: Vec<Vec<u8>>,
     refs: Vec<(&'static [u8; 4], u16, Vec<u16>)>,
+    /// Entity groups for `grpl`: type, group id, entity ids.
+    groups: Vec<(&'static [u8; 4], u32, Vec<u32>)>,
+    /// [`Spec::hvcc_padding`].
+    hvcc_padding: u16,
 }
 
 impl File {
@@ -405,7 +440,14 @@ impl File {
         let mut tiles = Vec::new();
         for r in 0..rows {
             for c in 0..cols {
-                let coded = picture(bit_depth, mono, &|x, y| sample((c * TILE + x).min(w - 1), (r * TILE + y).min(h - 1)));
+                let mut coded = picture(bit_depth, mono, &|x, y| sample((c * TILE + x).min(w - 1), (r * TILE + y).min(h - 1)));
+                if self.hvcc_padding > 0 {
+                    // One more array, after the count at byte 22: a VPS (type 32) of at least its header.
+                    let len = self.hvcc_padding.max(2);
+                    let padding = [&[0xa0, 0, 1][..], &len.to_be_bytes(), &[0x40, 1], &vec![0; usize::from(len) - 2]].concat();
+                    coded.hvcc[22] += 1;
+                    coded.hvcc.splice(23..23, padding);
+                }
                 let hv = *hvcc_prop.get_or_insert_with(|| self.prop(bx(b"hvcC", &coded.hvcc)));
                 tiles.push(self.add(b"hvc1", coded.data, vec![(hv, true), (tile_ispe, false)]));
             }
@@ -473,7 +515,18 @@ impl File {
             }
             full_box(b"iloc", 1, &l)
         };
-        let meta = |base| full_box(b"meta", 0, &[hdlr.clone(), pitm.clone(), iloc(base), iinf.clone(), iref.clone(), iprp.clone()].concat());
+        let mut grpl = Vec::new();
+        for (kind, group_id, ids) in &self.groups {
+            let mut g = group_id.to_be_bytes().to_vec();
+            g.extend_from_slice(&(ids.len() as u32).to_be_bytes());
+            for id in ids {
+                g.extend_from_slice(&id.to_be_bytes());
+            }
+            grpl.extend_from_slice(&full_box(kind, 0, &g));
+        }
+        let grpl = if self.groups.is_empty() { Vec::new() } else { bx(b"grpl", &grpl) };
+        let meta =
+            |base| full_box(b"meta", 0, &[hdlr.clone(), pitm.clone(), iloc(base), iinf.clone(), iref.clone(), iprp.clone(), grpl.clone()].concat());
         let start = (ftyp.len() + meta(0).len() + 8) as u32;
         let mdat = bx(b"mdat", &self.items.iter().flat_map(|i| i.data.iter().copied()).collect::<Vec<u8>>());
         [ftyp, meta(start), mdat].concat()
@@ -482,7 +535,7 @@ impl File {
 
 /// Writes the HEIF file `spec` describes.
 pub fn build(spec: &Spec<'_>) -> Vec<u8> {
-    let mut f = File::default();
+    let mut f = File { hvcc_padding: spec.hvcc_padding, ..File::default() };
     let primary = f.image(spec.width, spec.height, spec.bit_depth, false, spec.sample);
     let mut assoc = Vec::new();
     for p in &spec.props {
@@ -524,7 +577,20 @@ pub fn build(spec: &Spec<'_>) -> Vec<u8> {
         }
         f.refs.push((b"auxl", id, vec![primary]));
     };
-    if let Some(alpha) = spec.alpha {
+    if let (Some(alpha), n @ 1..) = (spec.alpha, spec.alpha_tile_repeats) {
+        let tile = f.image(TILE, TILE, bd, true, &|x, y| [alpha(x, y), 0, 0]);
+        if let Some(it) = f.items.iter_mut().find(|i| i.id == tile) {
+            it.hidden = true;
+        }
+        let side = u32::from(n) * TILE;
+        let mut g = vec![0u8, 0, n - 1, n - 1];
+        g.extend_from_slice(&(side as u16).to_be_bytes());
+        g.extend_from_slice(&(side as u16).to_be_bytes());
+        let auxc = f.prop(full_box(b"auxC", 0, b"urn:mpeg:hevc:2015:auxid:1\0"));
+        let id = f.add(b"grid", g, vec![(auxc, true)]);
+        f.refs.push((b"dimg", id, vec![tile; usize::from(n) * usize::from(n)]));
+        f.refs.push((b"auxl", id, vec![primary]));
+    } else if let Some(alpha) = spec.alpha {
         aux(&mut f, "urn:mpeg:hevc:2015:auxid:1", &|x, y| [alpha(x, y), 0, 0]);
     }
     for urn in &spec.ignored_aux {
@@ -537,6 +603,31 @@ pub fn build(spec: &Spec<'_>) -> Vec<u8> {
             it.props.extend(assoc.iter().filter(|a| !a.2).map(|&(i, e, _)| (i, e)));
         }
         f.refs.push((b"thmb", id, vec![primary]));
+    }
+    if spec.stereo {
+        // The right eye: another image of the primary's size (the decoder still picks `pitm`)
+        let right = f.image(spec.width, spec.height, spec.bit_depth, false, spec.sample);
+        f.groups.push((b"ster", 1000, vec![u32::from(primary), u32::from(right)]));
+    }
+    if let n @ 1.. = spec.thumbnail_tile_repeats {
+        let tile = f.image(TILE, TILE, bd, false, spec.sample);
+        if let Some(it) = f.items.iter_mut().find(|i| i.id == tile) {
+            it.hidden = true;
+        }
+        let side = u32::from(n) * TILE;
+        let mut g = vec![0u8, 0, n - 1, n - 1];
+        g.extend_from_slice(&(side as u16).to_be_bytes());
+        g.extend_from_slice(&(side as u16).to_be_bytes());
+        let id = f.add(b"grid", g, Vec::new());
+        f.refs.push((b"dimg", id, vec![tile; usize::from(n) * usize::from(n)]));
+        f.refs.push((b"thmb", id, vec![primary]));
+    }
+    for &(id, kind, times) in &spec.relisted {
+        // A box's type follows its size.
+        let last = f.props.iter().rposition(|b| b.get(4..8) == Some(kind.as_slice()));
+        if let (Some(at), Some(it)) = (last, f.items.iter_mut().find(|i| i.id == id)) {
+            it.props.splice(0..0, std::iter::repeat_n((at as u8 + 1, false), times));
+        }
     }
     f.write(primary)
 }

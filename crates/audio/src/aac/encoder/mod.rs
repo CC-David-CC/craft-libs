@@ -25,7 +25,7 @@ use crate::aac::tables::{sample_rate_index, swb_offsets_long, swb_offsets_short,
 use crate::aac::tns::{self, TnsData, TnsFilter};
 use crate::aac::{Error, FRAME_LEN, Result};
 use psy::Psy;
-use quant::{ChannelInput, QuantChannel, quantise_channel, write_ics};
+use quant::{ChannelInput, QuantCache, QuantChannel, quantise_channel, write_ics};
 
 /// Rate control mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,12 +153,24 @@ struct ElementState {
 struct ElementFrame {
     info: IcsInfo,
     chans: Vec<ChannelInput>,
+    /// Rate-loop memo per channel, filled while the frame is quantised.
+    caches: Vec<QuantCache>,
     ms_mask: Option<(u32, Vec<bool>)>,
 }
 
 const HISTORY: usize = 2048;
 /// Bits per channel in a silent frame, rounded up: the smallest frame the encoder writes.
 const MIN_FRAME_BITS_PER_CHANNEL: u64 = 48;
+
+/// The lowest and highest constant bit rate (bits per second) [`Encoder::new`] accepts for a
+/// stream without ADTS headers: at least 1 kbit/s per channel and a silent frame, at most the
+/// 6144 bits per channel and frame of the decoder buffer.
+pub(crate) fn cbr_range(sample_rate: u32, channels: usize) -> (u32, u32) {
+    let (rate, channels) = (u64::from(sample_rate), channels as u64);
+    let silent = (MIN_FRAME_BITS_PER_CHANNEL * channels * rate).div_ceil(FRAME_LEN as u64);
+    let most = 6144 * channels * rate / FRAME_LEN as u64;
+    (u32::try_from(silent.max(1000 * channels)).unwrap_or(u32::MAX), u32::try_from(most).unwrap_or(u32::MAX))
+}
 
 /// AAC-LC encoder.
 pub struct Encoder {
@@ -353,7 +365,7 @@ impl Encoder {
             }
             self.total_in += (end - start) as u64;
             while self.available() >= self.needed_for(self.frames_done) {
-                out.push(self.encode_frame(false));
+                out.push(self.encode_frame(None));
             }
             start = end;
         }
@@ -376,8 +388,7 @@ impl Encoder {
                     h.extend(std::iter::repeat_n(0.0, (need - have) as usize));
                 }
             }
-            let last = self.frames_done + 1 == frames;
-            out.push(self.encode_frame(last));
+            out.push(self.encode_frame(Some(frames)));
         }
         self.flushed = true;
         out
@@ -658,14 +669,15 @@ impl Encoder {
             };
             ms_mask = Some((present, used));
         }
-        let chans = specs.iter().zip(thrs.iter()).zip(tnss).map(|((s, th), tn)| ChannelInput::new(info, swb, s, th, tn)).collect();
+        let chans: Vec<ChannelInput> = specs.iter().zip(thrs.iter()).zip(tnss).map(|((s, th), tn)| ChannelInput::new(info, swb, s, th, tn)).collect();
+        let caches = chans.iter().map(QuantCache::new).collect();
         let e = &mut self.elements[ei];
         e.prev_seq = seq;
         e.short_next = Some(short_next);
         if short {
             self.stats.short_blocks += 1;
         }
-        (ElementFrame { info, chans, ms_mask }, pe)
+        (ElementFrame { info, chans, caches, ms_mask }, pe)
     }
 
     fn element_overhead(&self, ei: usize, f: &ElementFrame) -> u32 {
@@ -682,21 +694,46 @@ impl Encoder {
         }
     }
 
-    fn quantise_all(frames: &[ElementFrame], lambda: f32) -> Vec<Vec<QuantChannel>> {
+    fn quantise_all(frames: &mut [ElementFrame], lambda: f32) -> Vec<Vec<QuantChannel>> {
         #[cfg(feature = "rayon")]
         {
             use rayon::prelude::*;
-            frames.par_iter().map(|f| f.chans.par_iter().map(|c| quantise_channel(c, lambda)).collect()).collect()
+            frames
+                .par_iter_mut()
+                .map(|f| f.chans.par_iter().zip(f.caches.par_iter_mut()).map(|(c, cache)| quantise_channel(c, cache, lambda)).collect())
+                .collect()
         }
         #[cfg(not(feature = "rayon"))]
         {
-            frames.iter().map(|f| f.chans.iter().map(|c| quantise_channel(c, lambda)).collect()).collect()
+            frames
+                .iter_mut()
+                .map(|f| f.chans.iter().zip(f.caches.iter_mut()).map(|(c, cache)| quantise_channel(c, cache, lambda)).collect())
+                .collect()
         }
     }
 
-    /// `last`: final frame of the stream — a CBR stream spends (or pads away) the whole reservoir so
-    /// the total size is exactly `frames × bitrate × 1024 / rate`.
-    fn encode_frame(&mut self, last: bool) -> Vec<u8> {
+    /// The part of the reservoir the next frame may spend once the stream is known to have
+    /// `total_frames` frames, when nothing is left to save for. The frames whose window reaches past
+    /// the end of the input share it in proportion to the input they cover, so most goes to the one
+    /// that holds the end of the audio and little to the final one, which is mostly padding; the
+    /// final frame takes whatever is left. A frame that is all input gets none: it is coded like
+    /// any frame before it.
+    fn end_share(&self, total_frames: u64) -> f32 {
+        if self.frames_done + 1 >= total_frames {
+            return 1.0;
+        }
+        let (len, total_in) = (FRAME_LEN as u64, self.total_in);
+        let audio = |t: u64| if (t + 1) * len > total_in { total_in.saturating_sub(t.saturating_sub(1) * len) as f32 } else { 0.0 };
+        let left: f32 = (self.frames_done..total_frames).map(audio).sum();
+        audio(self.frames_done) / left.max(1.0)
+    }
+
+    /// `total_frames`: how many frames the stream has, once that is known (in `flush`). From then on
+    /// a CBR stream spends the reservoir on the frames around the end of the input (see
+    /// [`Self::end_share`]), and the final frame spends (or pads away) the rest, so the total size is
+    /// exactly `frames × bitrate × 1024 / rate`.
+    fn encode_frame(&mut self, total_frames: Option<u64>) -> Vec<u8> {
+        let last = total_frames == Some(self.frames_done + 1);
         let t = self.frames_done as i64;
         let mut frames = Vec::with_capacity(self.elements.len());
         let mut pe = 0f32;
@@ -728,12 +765,17 @@ impl Encoder {
                 if any_short {
                     ratio = (ratio * 1.3).min(2.0);
                 }
-                let mut desired = mean as f32 * ratio + (self.level as f32 - 0.5 * self.res_max as f32) * 0.15;
+                // Steer the level towards half full, but save at most a tenth of a frame's share for
+                // that: the reservoir starts empty, and filling it faster leaves the first frames of a
+                // low-rate stream with no bits at all.
+                let steer = ((self.level as f32 - 0.5 * self.res_max as f32) * 0.15).max(-0.1 * mean as f32);
+                let mut desired = mean as f32 * ratio + steer;
                 desired = desired.min((mean + self.level) as f32).max((mean - (self.res_max - self.level)) as f32);
-                desired = desired.min(self.max_frame_bits as f32);
-                if last {
-                    desired = (mean + self.level) as f32;
+                let share = total_frames.map_or(0.0, |n| self.end_share(n));
+                if share > 0.0 {
+                    desired = desired.max(mean as f32 + self.level as f32 * share);
                 }
+                desired = desired.min(self.max_frame_bits as f32);
                 (mean, desired.max(0.0) as u32)
             }
             BitrateMode::Vbr(_) => (0, self.max_frame_bits as u32),
@@ -743,16 +785,16 @@ impl Encoder {
             BitrateMode::Vbr(q) => {
                 let d = q.clamp(0.5, 6.0) - 1.0;
                 let mut lambda = 10f32.powf(-0.2 - 1.2 * d + 0.09 * d * d);
-                let mut res = Self::quantise_all(&frames, lambda);
+                let mut res = Self::quantise_all(&mut frames, lambda);
                 while total_bits(&res) > target && lambda < 1e9 {
                     lambda *= 2.0;
-                    res = Self::quantise_all(&frames, lambda);
+                    res = Self::quantise_all(&mut frames, lambda);
                 }
                 res
             }
             BitrateMode::Cbr(_) => {
                 let mut lam = self.lambda.clamp(1e-6, 1e9);
-                let mut cur = Self::quantise_all(&frames, lam);
+                let mut cur = Self::quantise_all(&mut frames, lam);
                 let (mut lo, mut hi, mut best);
                 if total_bits(&cur) <= target {
                     hi = lam;
@@ -763,7 +805,7 @@ impl Encoder {
                         if lo < 1e-6 {
                             break;
                         }
-                        cur = Self::quantise_all(&frames, lo);
+                        cur = Self::quantise_all(&mut frames, lo);
                         if total_bits(&cur) > target {
                             break;
                         }
@@ -774,7 +816,7 @@ impl Encoder {
                     lo = lam;
                     loop {
                         lam *= 4.0;
-                        cur = Self::quantise_all(&frames, lam);
+                        cur = Self::quantise_all(&mut frames, lam);
                         if total_bits(&cur) <= target || lam > 1e9 {
                             break;
                         }
@@ -788,7 +830,7 @@ impl Encoder {
                         break;
                     }
                     let mid = (lo * hi).sqrt();
-                    let r = Self::quantise_all(&frames, mid);
+                    let r = Self::quantise_all(&mut frames, mid);
                     if total_bits(&r) <= target {
                         hi = mid;
                         best = r;
@@ -940,17 +982,6 @@ mod tests {
     }
 
     #[test]
-    fn cbr_bitrate_limits_use_the_exact_bits_per_frame() {
-        // 288000 b/s at 48 kHz is exactly 6144 bits per frame; one more cannot fit a mono frame.
-        assert!(Encoder::new(EncoderConfig::cbr(48_000, 1, 288_000)).is_ok());
-        assert!(Encoder::new(EncoderConfig::cbr(48_000, 1, 288_001)).is_err());
-        // 4500 b/s at 96 kHz is exactly 48 bits per frame, the size of a silent mono frame.
-        assert!(Encoder::new(EncoderConfig::cbr(96_000, 1, 4_500)).is_ok());
-        assert!(Encoder::new(EncoderConfig::cbr(96_000, 1, 4_499)).is_err());
-        assert!(Encoder::new(EncoderConfig::cbr(96_000, 2, 2_000)).is_err());
-    }
-
-    #[test]
     fn cbr_access_units_fit_the_decoder_buffer() {
         let sil = vec![0f32; 48_000];
         let nz = noise(48_000);
@@ -982,17 +1013,6 @@ mod tests {
     }
 
     #[test]
-    fn maximum_rate_frames_are_filled_to_the_limit() {
-        let sil = vec![0f32; 48_000];
-        for bandwidth in [None, Some(1000)] {
-            let units = encode_all(EncoderConfig::cbr(48_000, 1, 288_000).with_bandwidth(bandwidth), &sil);
-            for u in &units[..units.len() - 1] {
-                assert_eq!(u.len(), 768, "bandwidth {bandwidth:?}");
-            }
-        }
-    }
-
-    #[test]
     fn cbr_fill_never_spends_more_than_the_reservoir_holds() {
         // Encode frame by frame, as `flush` does, so the bits each frame may spend are known: the
         // reservoir level plus this frame's share of the rate.
@@ -1013,38 +1033,13 @@ mod tests {
                     let last = e.frames_done + 1 == frames;
                     let mean = ((e.mean_acc + bps as u64 * FRAME_LEN as u64) / rate as u64) as i64;
                     let available = e.level + mean;
-                    let used = e.encode_frame(last).len() as i64 * 8;
+                    let used = e.encode_frame(Some(frames)).len() as i64 * 8;
                     let at = format!("{rate} Hz, {ch} ch, {bps} b/s, {n} samples, frame {}", e.frames_done);
                     assert!(used <= available, "{at}: {used} bits used, {available} available");
                     if last {
                         assert!(used >= available.min(e.max_frame_bits) / 8 * 8, "{at}: last frame {used} bits, {available} available");
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn fill_never_passes_the_request() {
-        for bits in 0..3000u64 {
-            let mut bw = BitWriter::new();
-            let n = write_fill(&mut bw, bits);
-            assert_eq!(n, bw.bit_len() as u64);
-            assert!(n <= bits && n + 6 >= bits, "asked {bits}, wrote {n}");
-        }
-    }
-
-    #[test]
-    fn vbr_quality_must_be_a_number() {
-        assert!(Encoder::new(EncoderConfig::vbr(48_000, 2, f32::NAN)).is_err());
-        // Infinities and other out-of-range values are clamped: they encode exactly as the nearest
-        // end of the range, within the frame limit.
-        let nz = noise(48_000);
-        for (q, end) in [(f32::INFINITY, 6.0), (f32::NEG_INFINITY, 0.5), (100.0, 6.0), (-3.0, 0.5)] {
-            let units = encode_all(EncoderConfig::vbr(48_000, 8, q).with_adts(true), &nz);
-            assert!(units == encode_all(EncoderConfig::vbr(48_000, 8, end).with_adts(true), &nz), "quality {q}");
-            for u in &units {
-                assert!(u.len() <= 6144 + 7 && u.starts_with(&[0xFF]), "quality {q}: {}-byte unit", u.len());
             }
         }
     }

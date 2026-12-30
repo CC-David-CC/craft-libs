@@ -123,7 +123,8 @@ impl ImageInfo {
     /// costs it a length check.
     fn chunk_grid(&self) -> (usize, u32, usize) {
         let (across, down) = self.grid();
-        let per_plane = across as usize * down as usize;
+        // saturating: two u32s multiply past a 32-bit usize (wasm32), where an unchecked product wraps
+        let per_plane = (across as usize).saturating_mul(down as usize);
         let planes = if self.planar == 2 { self.samples_per_pixel as usize } else { 1 };
         (self.offsets.len().min(per_plane.saturating_mul(planes)), across, per_plane)
     }
@@ -142,15 +143,19 @@ impl ImageInfo {
     }
 
     /// All chunks that have an offset. Missing byte counts are inferred as "to the next offset / end of data"
-    /// using `data_len`.
+    /// using `data_len`. A file holds at most one chunk per byte, so no more than `data_len` descriptors are
+    /// built: offsets are bounded only by the reader's value budget and may overlap, and a hostile directory
+    /// would otherwise cost 48 bytes of descriptor for every few bytes of file.
     pub fn chunks(&self, data_len: u64) -> Vec<Chunk> {
         let (n, across, per_plane) = self.chunk_grid();
+        let n = n.min(usize::try_from(data_len).unwrap_or(usize::MAX));
         let (cw, ch) = self.chunk_size();
         let mut out = Vec::with_capacity(n);
         // the distinct offsets in order, for chunks without a byte count (sorted once, not scanned per chunk)
         let mut sorted: Vec<u64> = Vec::new();
         if (0..n).any(|i| self.byte_counts.get(i).is_none_or(|&l| l == 0)) {
             sorted = self.offsets.clone();
+            count_offset_reads(sorted.len());
             sorted.sort_unstable();
             sorted.dedup();
         }
@@ -169,7 +174,13 @@ impl ImageInfo {
                 Some(&l) if l > 0 => l,
                 _ => {
                     // infer: up to the next larger offset, else end of data
-                    let next = sorted.get(sorted.partition_point(|&o| o <= offset)).copied().unwrap_or(data_len);
+                    let next = sorted
+                        .get(sorted.partition_point(|&o| {
+                            count_offset_reads(1);
+                            o <= offset
+                        }))
+                        .copied()
+                        .unwrap_or(data_len);
                     next.saturating_sub(offset)
                 }
             };
@@ -177,6 +188,30 @@ impl ImageInfo {
         }
         out
     }
+}
+
+// The offsets `ImageInfo::chunks` sorts and then reads to infer missing byte counts, on this
+// thread, and the most a test lets it read: past that the count fails the test at once rather
+// than after the rest of the work.
+#[cfg(test)]
+std::thread_local! {
+    static OFFSET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OFFSET_READ_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[inline]
+fn count_offset_reads(count: usize) {
+    #[cfg(test)]
+    {
+        let reads = OFFSET_READS.with(|reads| {
+            reads.set(reads.get().saturating_add(count));
+            reads.get()
+        });
+        let limit = OFFSET_READ_LIMIT.with(std::cell::Cell::get);
+        assert!(reads <= limit, "{reads} offsets read, more than the {limit} allowed");
+    }
+    #[cfg(not(test))]
+    let _ = count;
 }
 
 /// The bytes of a chunk, clipped to the available data (truncated files yield a shorter slice).
@@ -212,23 +247,23 @@ mod tests {
         }
     }
 
-    /// One offset is one chunk, and `single_chunk` refuses to build descriptors when the image declares more.
-    #[test]
-    fn single_chunk_is_the_only_chunk() {
-        let one = strips(vec![50], vec![10]);
-        assert_eq!(one.single_chunk(100).map(|c| (c.index, c.offset, c.len)), one.chunks(100).first().map(|c| (c.index, c.offset, c.len)));
-        // the inferred length matches too, and never falls back past the data
-        let inferred = strips(vec![70], vec![]);
-        assert_eq!(inferred.single_chunk(100).map(|c| c.len), Some(30));
-        assert!(strips(vec![50, 10], vec![10, 5]).single_chunk(100).is_none(), "a multi-chunk image has no single chunk");
-        assert!(strips(Vec::new(), Vec::new()).single_chunk(100).is_none());
-    }
-
     #[test]
     fn missing_byte_counts_run_to_the_next_larger_offset() {
         let info = strips(vec![50, 10, 30, 10, 70], vec![0, 0, 5]);
         let lens: Vec<u64> = info.chunks(100).iter().map(|c| c.len).collect();
         assert_eq!(lens, vec![20, 20, 5, 20, 30]);
+    }
+
+    /// `single_chunk` refuses a strip array of 100 000 strips from its length, without reading the offsets to
+    /// build a descriptor for each strip. An image of one strip gives that strip.
+    #[test]
+    fn single_chunk_refuses_many_strips_without_reading_their_offsets() {
+        OFFSET_READS.with(|reads| reads.set(0));
+        assert_eq!(strips(vec![8; 100_000], Vec::new()).single_chunk(1_000_000), None);
+        assert_eq!(OFFSET_READS.with(std::cell::Cell::get), 0);
+
+        let one = strips(vec![8], Vec::new()).single_chunk(1_000_000).unwrap();
+        assert_eq!((one.offset, one.len), (8, 999_992));
     }
 
     /// A million strips without byte counts (offsets in descending order) are measured in one sort, not one
@@ -237,12 +272,12 @@ mod tests {
     fn many_strips_without_byte_counts_are_fast() {
         let n = 1_000_000u64;
         let info = strips((0..n).rev().map(|i| 1000 + i * 2).collect(), Vec::new());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let chunks = info.chunks(1000 + n * 2);
-            let _ = tx.send(chunks.iter().map(|c| c.len).collect::<Vec<u64>>());
-        });
-        let lens = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("chunks() took longer than 20 s");
+        // One sort of the offsets, then a bisection of them per strip, not a scan or a sort per strip.
+        let per_strip = n.ilog2() as usize + 2;
+        OFFSET_READS.with(|reads| reads.set(0));
+        OFFSET_READ_LIMIT.with(|limit| limit.set(n as usize * (per_strip + 1)));
+        let lens: Vec<u64> = info.chunks(1000 + n * 2).iter().map(|c| c.len).collect();
+        OFFSET_READ_LIMIT.with(|limit| limit.set(usize::MAX));
         assert!(lens.iter().all(|&l| l == 2));
     }
 }

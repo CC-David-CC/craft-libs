@@ -2,26 +2,37 @@
 //! compensation, soft-proofing chains, and fast lookup-table evaluation of pixel buffers.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::clut::{Clut, MAX_CHANNELS};
 use crate::curve::Curve;
 use crate::math;
 use crate::pipeline::{Pipeline, Stage};
 use crate::profile::{ColorSpace, Pcs, Profile, ProfileClass};
-use crate::{CmsError, Intent, check_len, invalid_arg};
+use crate::{CmsError, GpuMatrixShaper, Intent, check_len, invalid_arg};
+
+mod link;
+mod par;
+
+pub use link::black_point;
+pub(crate) use link::{fits_shadows, link_stages, same_tables};
+use par::{par_inplace, par_rows};
 
 /// Sample storage of a byte buffer for [`Transform::convert_bytes_many`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleKind {
+    #[allow(missing_docs)]
     U8,
+    #[allow(missing_docs)]
     U16,
+    #[allow(missing_docs)]
     F32,
 }
 
 /// Options for building a [`Transform`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransformOptions {
+    #[allow(missing_docs)]
     pub intent: Intent,
     /// Adobe-style black point compensation (ignored for absolute colorimetric).
     pub bpc: bool,
@@ -38,13 +49,16 @@ impl Default for TransformOptions {
 
 /// Grid sizes of the device-link tables built for integer (and fast float) evaluation.
 pub const GRID_3D: usize = 33;
+/// Grid points per axis of 4-input tables (grid of 17⁴ nodes).
 pub const GRID_4D: usize = 17;
-const TABLE_1D: usize = 4096;
+const TABLE_1D: usize = GpuMatrixShaper::INPUT_INTERVALS;
 /// Resolution of output shaper tables (indexed by `x^(1/4)`).
-const OUT_TABLE: usize = 4096;
+const OUT_TABLE: usize = GpuMatrixShaper::OUTPUT_ENTRIES;
+// The blocked matrix/TRC path wraps table indices with a mask instead of a bounds check.
+const _: () = assert!(OUT_TABLE.is_power_of_two());
 
 /// ICC v4 perceptual reference medium black (ICC.1:2010 §6.3.4.4), XYZ.
-const PERCEPTUAL_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287];
+pub(crate) const PERCEPTUAL_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287];
 
 /// Accelerated representation of a transform.
 #[derive(Debug)]
@@ -68,8 +82,18 @@ struct Post {
 impl Post {
     #[inline]
     fn eval(&self, c: usize, x: f32) -> f32 {
+        self.at(c, Self::position(x))
+    }
+
+    /// Where `x` lies in a table.
+    #[inline]
+    fn position(x: f32) -> f32 {
+        x.clamp(0.0, 1.0).sqrt().sqrt() * (OUT_TABLE - 1) as f32
+    }
+
+    #[inline]
+    fn at(&self, c: usize, u: f32) -> f32 {
         let t = &self.tables[c];
-        let u = x.clamp(0.0, 1.0).sqrt().sqrt() * (OUT_TABLE - 1) as f32;
         let i = (u as usize).min(OUT_TABLE - 2);
         let f = u - i as f32;
         t[i] + (t[i + 1] - t[i]) * f
@@ -91,6 +115,8 @@ pub struct Transform {
     post: Option<Post>,
     /// Pre-located grid coordinates per 8-bit code: (offset contribution, fraction) per input.
     grid8: Vec<[(u32, f32); 256]>,
+    /// For an exact core: the first stage's curves at every 8-bit code.
+    exact8: Vec<[f32; 256]>,
     white: Option<White>,
 }
 
@@ -111,6 +137,7 @@ impl Transform {
         Self::with_options(src, dst, TransformOptions { intent, bpc, ..Default::default() })
     }
 
+    /// Like [`Transform::new`], with every option in `opts`.
     pub fn with_options(src: &Profile, dst: &Profile, opts: TransformOptions) -> Result<Transform, CmsError> {
         let stages = link_stages(src, dst, opts.intent, opts.bpc)?;
         let mut t = Self::from_pipeline(Pipeline::new(src.channels(), stages)?, opts)?;
@@ -138,9 +165,47 @@ impl Transform {
     }
 
     /// Builds a transform from an arbitrary pipeline over normalised values.
-    pub fn from_pipeline(mut pipeline: Pipeline, opts: TransformOptions) -> Result<Transform, CmsError> {
+    pub fn from_pipeline(pipeline: Pipeline, opts: TransformOptions) -> Result<Transform, CmsError> {
+        Self::build(pipeline, opts, true)
+    }
+
+    /// Like [`Transform::with_options`], without lookup tables: every evaluation runs the exact
+    /// pipeline. For callers that only use [`Transform::eval`], which never reads the tables.
+    pub fn exact_with_options(src: &Profile, dst: &Profile, opts: TransformOptions) -> Result<Transform, CmsError> {
+        let stages = link_stages(src, dst, opts.intent, opts.bpc)?;
+        let mut t = Self::build(Pipeline::new(src.channels(), stages)?, opts, false)?;
+        if opts.intent != Intent::AbsoluteColorimetric {
+            t.keep_white(src.color_space, dst.color_space);
+        }
+        Ok(t)
+    }
+
+    /// Whether this transform holds lookup tables for integer and fast evaluation.
+    pub fn has_tables(&self) -> bool {
+        let core = match &self.core {
+            Core::Shaper { curves8, curves, .. } => !curves8.is_empty() || !curves.is_empty(),
+            Core::Grid(_) => true,
+            Core::Exact => false,
+        };
+        core || self.post.is_some() || !self.grid8.is_empty() || !self.exact8.is_empty()
+    }
+
+    fn build(mut pipeline: Pipeline, opts: TransformOptions, tables: bool) -> Result<Transform, CmsError> {
         pipeline.optimize();
         let (inputs, outputs) = (pipeline.inputs(), pipeline.outputs());
+        if !tables {
+            return Ok(Transform {
+                inputs,
+                outputs,
+                opts,
+                pipeline,
+                core: Core::Exact,
+                post: None,
+                grid8: Vec::new(),
+                exact8: Vec::new(),
+                white: None,
+            });
+        }
         // Split trailing inverse curves into accurate output tables.
         let mut head = pipeline.stages().to_vec();
         let mut post = None;
@@ -202,7 +267,13 @@ impl Transform {
                 .collect(),
             _ => Vec::new(),
         };
-        Ok(Transform { inputs, outputs, opts, pipeline, core, post, grid8, white: None })
+        let exact8 = match (&core, pipeline.stages().first()) {
+            (Core::Exact, Some(Stage::Curves(cs))) if cs.len() == inputs && inputs <= 4 => {
+                cs.iter().map(|c| std::array::from_fn(|i| c.eval(i as f32 / 255.0))).collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(Transform { inputs, outputs, opts, pipeline, core, post, grid8, exact8, white: None })
     }
 
     /// White preservation: the source's device white maps to exactly the destination's device
@@ -265,18 +336,46 @@ impl Transform {
         }
     }
 
+    /// Number of input channels.
     pub fn inputs(&self) -> usize {
         self.inputs
     }
+    /// Number of output channels.
     pub fn outputs(&self) -> usize {
         self.outputs
     }
+    /// The options this transform was built with.
     pub fn options(&self) -> TransformOptions {
         self.opts
     }
     /// The exact evaluation pipeline.
     pub fn pipeline(&self) -> &Pipeline {
         &self.pipeline
+    }
+
+    /// A separable RGB transform for accurate GPU display conversion, when available.
+    ///
+    /// Reuses the input/matrix/output acceleration of the integer conversion path instead
+    /// of interpolating final encoded RGB over a coarse 3D grid. Returns `None` for other
+    /// channel counts, CLUTs, proofing stages, or invalid/unavailable table data, so callers
+    /// can keep their existing display-LUT fallback. This is an SDR representation; see
+    /// [`GpuMatrixShaper`] for the precise sampling and clamping contract.
+    pub fn gpu_matrix_shaper(&self) -> Option<GpuMatrixShaper> {
+        if self.inputs != 3 || self.outputs != 3 {
+            return None;
+        }
+        let Core::Shaper { curves, matrix, .. } = &self.core else { return None };
+        let mut rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        if let Some((nr, nc, coefficients, offsets)) = matrix {
+            if *nr != 3 || *nc != 3 || coefficients.len() != 9 || offsets.len() != 3 {
+                return None;
+            }
+            for (row, (coefficients, offset)) in rows.iter_mut().zip(coefficients.as_chunks::<3>().0.iter().zip(offsets)) {
+                let [r, g, b] = coefficients;
+                *row = [*r, *g, *b, *offset];
+            }
+        }
+        GpuMatrixShaper::from_parts(rows, curves, self.post.as_ref().map(|p| p.tables.as_slice()))
     }
 
     /// Exact evaluation of one colour: `input` holds at least `inputs` normalised values, `out`
@@ -289,7 +388,19 @@ impl Transform {
 
     /// Lookup-table evaluation of one colour (what integer buffers use); slices as in
     /// [`Transform::eval`].
+    #[inline]
     pub fn eval_fast(&self, input: &[f32], out: &mut [f32]) -> Result<(), CmsError> {
+        if let (&[c, m, y, k], [r, g, b]) = (input, &mut *out)
+            && let Some(rgb) = self.fast_4_to_3([c, m, y, k])
+        {
+            [*r, *g, *b] = rgb;
+            return Ok(());
+        }
+        self.eval_fast_any(input, out)
+    }
+
+    /// [`Transform::eval_fast`] for any number of channels.
+    fn eval_fast_any(&self, input: &[f32], out: &mut [f32]) -> Result<(), CmsError> {
         self.check_io(input, out)?;
         self.fast(input, out);
         Ok(())
@@ -298,6 +409,44 @@ impl Transform {
     fn check_io(&self, input: &[f32], out: &[f32]) -> Result<(), CmsError> {
         check_len("transform input", input.len(), self.inputs)?;
         check_len("transform output", out.len(), self.outputs)
+    }
+
+    /// [`Transform::fast`] of a grid from four inks to three channels, which every pixel of a CMYK
+    /// document goes through on its way to the screen: the same arithmetic, in the same order, with
+    /// all sizes known when compiling. `None` for other transforms.
+    #[inline]
+    fn fast_4_to_3(&self, ink: [f32; 4]) -> Option<[f32; 3]> {
+        let Core::Grid(clut) = &self.core else { return None };
+        if clut.grid[..] != [GRID_4D; 4] || clut.outputs != 3 {
+            return None;
+        }
+        if let Some(w) = self.white_for(&ink) {
+            return w.try_into().ok();
+        }
+        const STRIDES: [usize; 4] = [3 * GRID_4D * GRID_4D * GRID_4D, 3 * GRID_4D * GRID_4D, 3 * GRID_4D, 3];
+        let pos = ink.map(|v| v.clamp(0.0, 1.0) * (GRID_4D - 1) as f32);
+        let node = pos.map(|p| (p as i32).min(GRID_4D as i32 - 2));
+        let frac: [f32; 4] = std::array::from_fn(|d| pos[d] - node[d] as f32);
+        let base: usize = (0..4).map(|d| node[d] as usize * STRIDES[d]).sum();
+        let ([p1, p2, p3], [w1, w2, w3]) = tetrahedron([STRIDES[1], STRIDES[2], STRIDES[3]], [frac[1], frac[2], frac[3]]);
+        // Four values, the last unused, so the compiler can work on all of them at once.
+        let cube = |base: usize| -> [f32; 4] {
+            let at = |p: usize| clut.data.get(base + p..base + p + 3).map_or([0.0; 4], |v| [v[0], v[1], v[2], 0.0]);
+            let (v0, v1, v2, v3) = (at(0), at(p1), at(p2), at(p3));
+            std::array::from_fn(|k| v0[k] + (v1[k] - v0[k]) * w1 + (v2[k] - v1[k]) * w2 + (v3[k] - v2[k]) * w3)
+        };
+        let mut mid = cube(base);
+        if frac[0] > 0.0 {
+            let hi = cube(base + STRIDES[0]);
+            mid = std::array::from_fn(|k| mid[k] + (hi[k] - mid[k]) * frac[0]);
+        }
+        Some(match &self.post {
+            Some(p) => {
+                let u = mid.map(Post::position);
+                [p.at(0, u[0]), p.at(1, u[1]), p.at(2, u[2])]
+            }
+            None => [mid[0], mid[1], mid[2]],
+        })
     }
 
     #[inline]
@@ -450,6 +599,10 @@ impl Transform {
                     }
                 }
             }
+            Core::Shaper { curves8, matrix: Some((3, 3, m, off)), .. } if self.shaper3_ok(curves8.len(), m.len(), off.len()) => {
+                let load = |sp: &[u8]| [curves8[0][sp[0] as usize], curves8[1][sp[1] as usize], curves8[2][sp[2] as usize]];
+                self.shaper3_blocks(s, ss, d, ds, extra, m, off, load, q);
+            }
             Core::Shaper { curves8, matrix, .. } => {
                 let mut v = [0.0f32; 16];
                 for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
@@ -458,6 +611,27 @@ impl Transform {
                     }
                     apply_matrix(matrix, &v, &mut mid, self.inputs);
                     self.finish(&mid, &mut out);
+                    for k in 0..self.outputs {
+                        dp[k] = q(out[k]);
+                    }
+                    for e in 0..extra {
+                        dp[self.outputs + e] = sp[self.inputs + e];
+                    }
+                }
+            }
+            Core::Exact if !self.exact8.is_empty() => {
+                let mut inp = [0.0f32; 16];
+                for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
+                    let mut v = [0.0f32; 16];
+                    for k in 0..self.inputs {
+                        inp[k] = sp[k] as f32 / 255.0;
+                        v[k] = self.exact8[k][sp[k] as usize];
+                    }
+                    // Device white stays exact, as on the per-pixel exact path.
+                    match self.white_for(&inp) {
+                        Some(w) => out[..self.outputs].copy_from_slice(w),
+                        None => self.pipeline.eval_after_first(&mut v, &mut out),
+                    }
                     for k in 0..self.outputs {
                         dp[k] = q(out[k]);
                     }
@@ -484,6 +658,74 @@ impl Transform {
         }
     }
 
+    fn shaper3_ok(&self, curves: usize, m: usize, off: usize) -> bool {
+        self.inputs == 3
+            && self.outputs == 3
+            && curves == 3
+            && m == 9
+            && off == 3
+            && self.post.as_ref().is_some_and(|p| p.tables.len() == 3 && p.tables.iter().all(|t| t.len() == OUT_TABLE))
+    }
+
+    /// Matrix/TRC transform of whole pixels in blocks: the matrix and the output-table index
+    /// maths run over a block of pixels at a time (same operations, same order, per pixel).
+    #[allow(clippy::too_many_arguments)]
+    fn shaper3_blocks<S: Copy>(
+        &self,
+        s: &[S],
+        ss: usize,
+        d: &mut [S],
+        ds: usize,
+        extra: usize,
+        m: &[f32],
+        off: &[f32],
+        load: impl Fn(&[S]) -> [f32; 3],
+        store: impl Fn(f32) -> S,
+    ) {
+        const B: usize = 64;
+        let Some(post) = self.post.as_ref() else { return };
+        let tabs = [&post.tables[0][..OUT_TABLE], &post.tables[1][..OUT_TABLE], &post.tables[2][..OUT_TABLE]];
+        let m: [f32; 9] = std::array::from_fn(|i| m[i]);
+        let off: [f32; 3] = std::array::from_fn(|i| off[i]);
+        let n_px = (s.len() / ss).min(d.len() / ds);
+        let mut x = [[0.0f32; B]; 3];
+        let mut start = 0;
+        while start < n_px {
+            let n = B.min(n_px - start);
+            let sb = &s[start * ss..(start + n) * ss];
+            let db = &mut d[start * ds..(start + n) * ds];
+            for (j, sp) in sb.chunks_exact(ss).enumerate() {
+                let [a, b, c] = load(sp);
+                for r in 0..3 {
+                    let mut acc = off[r];
+                    acc += m[r * 3] * a;
+                    acc += m[r * 3 + 1] * b;
+                    acc += m[r * 3 + 2] * c;
+                    x[r][j] = acc;
+                }
+            }
+            for (ch, t) in tabs.iter().enumerate() {
+                let mut u = [0.0f32; B];
+                let mut ix = [0i32; B];
+                for j in 0..B {
+                    let v = x[ch][j].clamp(0.0, 1.0).sqrt().sqrt() * (OUT_TABLE - 1) as f32;
+                    let i = (v as i32).min(OUT_TABLE as i32 - 2);
+                    ix[j] = i;
+                    u[j] = v - i as f32;
+                }
+                for (j, dp) in db.chunks_exact_mut(ds).enumerate() {
+                    let i = ix[j] as usize & (OUT_TABLE - 1);
+                    let (v0, v1) = (t[i], t[(i + 1) & (OUT_TABLE - 1)]);
+                    dp[ch] = store(v0 + (v1 - v0) * u[j]);
+                }
+            }
+            for (sp, dp) in sb.chunks_exact(ss).zip(db.chunks_exact_mut(ds)) {
+                dp[3..3 + extra].copy_from_slice(&sp[3..3 + extra]);
+            }
+            start += n;
+        }
+    }
+
     /// Converts 16-bit pixels (see [`Transform::convert_f32`] for the layout).
     pub fn convert_u16(&self, src: &[u16], src_stride: usize, dst: &mut [u16], dst_stride: usize, copy_extra: bool) -> Result<(), CmsError> {
         self.check_buffers(src.len(), src_stride, dst.len(), dst_stride)?;
@@ -493,6 +735,14 @@ impl Transform {
     }
 
     fn run_u16(&self, s: &[u16], ss: usize, d: &mut [u16], ds: usize, extra: usize) {
+        if let Core::Shaper { curves, matrix: Some((3, 3, m, off)), .. } = &self.core
+            && self.shaper3_ok(curves.len(), m.len(), off.len())
+        {
+            let load = |sp: &[u16]| {
+                [table(&curves[0], sp[0] as f32 / 65535.0), table(&curves[1], sp[1] as f32 / 65535.0), table(&curves[2], sp[2] as f32 / 65535.0)]
+            };
+            return self.shaper3_blocks(s, ss, d, ds, extra, m, off, load, |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
+        }
         let mut inp = [0.0f32; 16];
         let mut out = [0.0f32; 16];
         for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
@@ -628,198 +878,72 @@ fn apply_matrix(m: &Option<(usize, usize, Vec<f32>, Vec<f32>)>, v: &[f32; 16], o
     }
 }
 
-// ------------------------------------------------------------ parallel helpers
-
-#[cfg(not(target_arch = "wasm32"))]
-const PAR_MIN_PIXELS: usize = 16 * 1024;
-#[cfg(not(target_arch = "wasm32"))]
-const PAR_CHUNK_PIXELS: usize = 8 * 1024;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn par_rows<S: Sync, D: Send>(src: &[S], ss: usize, dst: &mut [D], ds: usize, f: impl Fn(&[S], &mut [D]) + Sync) {
-    use rayon::prelude::*;
-    let n = (src.len() / ss).min(dst.len() / ds);
-    let (src, dst) = (&src[..n * ss], &mut dst[..n * ds]);
-    if n < PAR_MIN_PIXELS {
-        return f(src, dst);
-    }
-    src.par_chunks(PAR_CHUNK_PIXELS * ss).zip(dst.par_chunks_mut(PAR_CHUNK_PIXELS * ds)).for_each(|(s, d)| f(s, d));
-}
-
-#[cfg(target_arch = "wasm32")]
-fn par_rows<S: Sync, D: Send>(src: &[S], ss: usize, dst: &mut [D], ds: usize, f: impl Fn(&[S], &mut [D]) + Sync) {
-    let n = (src.len() / ss).min(dst.len() / ds);
-    f(&src[..n * ss], &mut dst[..n * ds]);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn par_inplace(buf: &mut [f32], stride: usize, f: impl Fn(&mut [f32]) + Sync) {
-    use rayon::prelude::*;
-    if buf.len() / stride < PAR_MIN_PIXELS {
-        return f(buf);
-    }
-    buf.par_chunks_mut(PAR_CHUNK_PIXELS * stride).for_each(&f);
-}
-
-#[cfg(target_arch = "wasm32")]
-fn par_inplace(buf: &mut [f32], _stride: usize, f: impl Fn(&mut [f32]) + Sync) {
-    f(buf)
-}
-
-// ------------------------------------------------------------ linking
-
-/// Stages from `src` device values to `dst` device values.
-pub(crate) fn link_stages(src: &Profile, dst: &Profile, intent: Intent, bpc: bool) -> Result<Vec<Stage>, CmsError> {
-    for p in [src, dst] {
-        // A Lab DeviceLink stands in for an abstract profile only when it also ends in Lab.
-        let lab_to_lab =
-            p.color_space == ColorSpace::Lab && p.a2b.iter().flatten().all(|l| l.outputs == 3) && p.b2a.iter().flatten().all(|l| l.inputs == 3);
-        if matches!(p.class, ProfileClass::DeviceLink | ProfileClass::NamedColor | ProfileClass::Abstract) && !lab_to_lab {
-            return Err(CmsError::Unsupported(format!("{:?} profiles cannot be used as a source or destination", p.class)));
-        }
-    }
-    let (mut stages, s_pcs) = src.device_to_pcs(intent)?;
-    let (d_stages, d_pcs) = dst.pcs_to_device(intent)?;
-    let adjust = connection(src, dst, intent, bpc)?;
-    match adjust {
-        Some((scale, offset)) => {
-            if s_pcs == Pcs::Lab {
-                stages.push(Stage::LabToXyz);
-            }
-            stages.push(Stage::Matrix {
-                rows: 3,
-                cols: 3,
-                m: vec![scale[0], 0.0, 0.0, 0.0, scale[1], 0.0, 0.0, 0.0, scale[2]],
-                offset: offset.to_vec(),
-            });
-            if d_pcs == Pcs::Lab {
-                stages.push(Stage::XyzToLab);
-            }
-        }
-        None => match (s_pcs, d_pcs) {
-            (Pcs::Lab, Pcs::Xyz) => stages.push(Stage::LabToXyz),
-            (Pcs::Xyz, Pcs::Lab) => stages.push(Stage::XyzToLab),
-            _ => {}
-        },
-    }
-    stages.extend(d_stages);
-    Ok(stages)
-}
-
-/// Per-component XYZ scale and offset applied in the PCS: absolute colorimetric media-white
-/// scaling or black point compensation. `None` = identity.
-/// Per-component XYZ `(scale, offset)`.
-type Affine3 = ([f64; 3], [f64; 3]);
-
-fn connection(src: &Profile, dst: &Profile, intent: Intent, bpc: bool) -> Result<Option<Affine3>, CmsError> {
-    if intent == Intent::AbsoluteColorimetric {
-        let (ws, wd) = (src.media_white(), dst.media_white());
-        // `wtpt` comes straight from the file. A zero, negative or non-finite component would
-        // make the scale NaN or infinite and poison every colour the transform produces, so a
-        // profile with such a media white is refused for this intent instead.
-        let usable = |w: &[f64; 3]| w.iter().all(|v| v.is_finite() && *v > 0.0);
-        if !usable(&ws) || !usable(&wd) {
-            return Err(CmsError::Invalid(format!("absolute colorimetric needs a positive media white point (source {ws:?}, destination {wd:?})")));
-        }
-        let s = [ws[0] / wd[0], ws[1] / wd[1], ws[2] / wd[2]];
-        if s.iter().all(|v| (v - 1.0).abs() < 1e-6) {
-            return Ok(None);
-        }
-        return Ok(Some((s, [0.0; 3])));
-    }
-    if !bpc {
-        return Ok(None);
-    }
-    let bs = black_point(src, intent, true)?;
-    let bd = black_point(dst, intent, false)?;
-    if (bs - bd).abs() < 1e-6 {
-        return Ok(None);
-    }
-    // Neutral black points (luminance only, as in Adobe's BPC), mapped linearly in XYZ so that
-    // the source black lands on the destination black and the white stays fixed.
-    let w = math::D50;
-    let mut scale = [1.0; 3];
-    let mut offset = [0.0; 3];
-    for i in 0..3 {
-        let (s, d) = (bs * w[i], bd * w[i]);
-        let a = (w[i] - d) / (w[i] - s);
-        scale[i] = a;
-        offset[i] = w[i] * (1.0 - a);
-    }
-    Ok(Some((scale, offset)))
-}
-
-/// Luminance (Y, D50-relative) of the profile's black point for `intent`.
-///
-/// Follows the structure of Adobe's published BPC algorithm: matrix/TRC profiles use device
-/// zero; v4 LUT profiles in perceptual/saturation use the perceptual reference black; other LUT
-/// profiles use the darkest colour the device reaches (Lab 0 round-tripped through BToA/AToB,
-/// or device black for additive spaces). The destination-side curve fitting of the paper is
-/// not implemented; the round-trip black is used directly.
-pub fn black_point(p: &Profile, intent: Intent, _input: bool) -> Result<f64, CmsError> {
-    if matches!(p.color_space, ColorSpace::Lab | ColorSpace::Xyz) {
-        return Ok(0.0);
-    }
-    let lut_based = p.a2b.iter().any(Option::is_some);
-    if lut_based && p.version.0 >= 4 && matches!(intent, Intent::Perceptual | Intent::Saturation) {
-        return Ok(PERCEPTUAL_BLACK[1]);
-    }
-    let pcs_y = |st: Vec<Stage>, pcs: Pcs, dev: &[f32]| -> Result<f64, CmsError> {
-        let pipe = Pipeline::new(p.channels(), st)?;
-        let mut o = [0.0f32; 16];
-        pipe.eval(dev, &mut o)?;
-        let y = match pcs {
-            Pcs::Xyz => o[1] as f64,
-            Pcs::Lab => math::lab_to_xyz([o[0] as f64, 0.0, 0.0], math::D50)[1],
-        };
-        Ok(y.clamp(0.0, 0.5))
-    };
-    let (to_pcs, pcs) = p.device_to_pcs(intent)?;
-    let additive = matches!(p.color_space, ColorSpace::Rgb | ColorSpace::Gray);
-    if additive || !lut_based {
-        let zero = vec![0.0f32; p.channels()];
-        return pcs_y(to_pcs, pcs, &zero);
-    }
-    // Subtractive LUT profile: darkest reachable colour.
-    let colorimetric = if intent == Intent::Saturation { Intent::Saturation } else { Intent::RelativeColorimetric };
-    match p.pcs_to_device(colorimetric) {
-        Ok((from_pcs, fpcs)) => {
-            let mut st = Vec::new();
-            if fpcs == Pcs::Xyz {
-                st.push(Stage::LabToXyz);
-            }
-            st.extend(from_pcs);
-            let pipe = Pipeline::new(3, st)?;
-            let mut dev = [0.0f32; 16];
-            pipe.eval(&[0.0, 0.0, 0.0], &mut dev)?;
-            pcs_y(to_pcs, pcs, dev.get(..p.channels()).unwrap_or(&dev))
-        }
-        Err(_) => {
-            let ones = vec![1.0f32; p.channels()];
-            pcs_y(to_pcs, pcs, &ones)
-        }
-    }
-}
-
 // ------------------------------------------------------------ cache
 
-type Key = (u64, u64, TransformOptions);
+type Key = (u64, u64, TransformOptions, bool);
 
-/// Process-wide cache of transforms keyed by profile content and options.
+/// A cached transform with the ICC bytes of the profiles it was built from.
+struct Entry {
+    src: Arc<Vec<u8>>,
+    dst: Arc<Vec<u8>>,
+    transform: Arc<Transform>,
+}
+
+/// Process-wide cache of transforms keyed by profile content and options. The key is the
+/// profiles' 64-bit hashes, which a crafted profile can share with another, so a hit counts only
+/// when the bytes match too; a colliding pair gets its own, uncached transform.
 pub fn cached(src: &Profile, dst: &Profile, opts: TransformOptions) -> Result<Arc<Transform>, CmsError> {
-    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<Transform>>>> = OnceLock::new();
-    let key = (src.content_hash(), dst.content_hash(), opts);
+    cached_in(src, dst, opts, true)
+}
+
+/// Like [`cached`], for transforms built without lookup tables ([`Transform::exact_with_options`]).
+pub fn cached_exact(src: &Profile, dst: &Profile, opts: TransformOptions) -> Result<Arc<Transform>, CmsError> {
+    cached_in(src, dst, opts, false)
+}
+
+fn cached_in(src: &Profile, dst: &Profile, opts: TransformOptions, tables: bool) -> Result<Arc<Transform>, CmsError> {
+    static CACHE: OnceLock<Mutex<HashMap<Key, Entry>>> = OnceLock::new();
+    let build =
+        |src: &Profile, dst: &Profile| if tables { Transform::with_options(src, dst, opts) } else { Transform::exact_with_options(src, dst, opts) };
+    let key = (src.content_hash(), dst.content_hash(), opts, tables);
+    let (src_bytes, dst_bytes) = (src.to_bytes(), dst.to_bytes());
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(t) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(t.clone());
+    let hit =
+        cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|e| (e.src == src_bytes && e.dst == dst_bytes).then(|| e.transform.clone()));
+    match hit {
+        Some(Some(t)) => return Ok(t),
+        Some(None) => return Ok(Arc::new(build(src, dst)?)),
+        None => {}
     }
-    let t = Arc::new(Transform::with_options(src, dst, opts)?);
-    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Arc::new(build(src, dst)?);
+    let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if c.len() > 64 {
         c.clear();
     }
-    c.insert(key, t.clone());
+    c.insert(key, Entry { src: src_bytes, dst: dst_bytes, transform: t.clone() });
     Ok(t)
+}
+
+/// The tetrahedron of a cube with strides `s` that holds the fractions `r`: the offsets of its
+/// nodes after the cube's first, and their weights.
+#[inline]
+fn tetrahedron([sx, sy, sz]: [usize; 3], [rx, ry, rz]: [f32; 3]) -> ([usize; 3], [f32; 3]) {
+    let far = sx + sy + sz;
+    if rx >= ry {
+        if ry >= rz {
+            ([sx, sx + sy, far], [rx, ry, rz])
+        } else if rx >= rz {
+            ([sx, sx + sz, far], [rx, rz, ry])
+        } else {
+            ([sz, sx + sz, far], [rz, rx, ry])
+        }
+    } else if rx >= rz {
+        ([sy, sx + sy, far], [ry, rx, rz])
+    } else if ry >= rz {
+        ([sy, sy + sz, far], [ry, rz, rx])
+    } else {
+        ([sz, sy + sz, far], [rz, ry, rx])
+    }
 }
 
 impl Clut {
@@ -827,23 +951,7 @@ impl Clut {
     #[inline]
     pub(crate) fn tetra_pub(&self, base: usize, s: [usize; 3], r: [f32; 3], out: &mut [f32; 16]) {
         let d = &self.data;
-        let [rx, ry, rz] = r;
-        let [sx, sy, sz] = s;
-        let (p1, p2, p3, w1, w2, w3) = if rx >= ry {
-            if ry >= rz {
-                (sx, sx + sy, sx + sy + sz, rx, ry, rz)
-            } else if rx >= rz {
-                (sx, sx + sz, sx + sy + sz, rx, rz, ry)
-            } else {
-                (sz, sx + sz, sx + sy + sz, rz, rx, ry)
-            }
-        } else if rx >= rz {
-            (sy, sx + sy, sx + sy + sz, ry, rx, rz)
-        } else if ry >= rz {
-            (sy, sy + sz, sx + sy + sz, ry, rz, rx)
-        } else {
-            (sz, sy + sz, sx + sy + sz, rz, ry, rx)
-        };
+        let ([p1, p2, p3], [w1, w2, w3]) = tetrahedron(s, r);
         let o = self.outputs.min(MAX_CHANNELS);
         for k in 0..o {
             let v0 = d[base + k];

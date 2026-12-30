@@ -1,18 +1,20 @@
 //! Streams.
 
 use crate::crypto::DecryptionTarget;
-use crate::filter::Filter;
+use crate::filter::{Filter, JpxOpacity};
 use crate::object;
 use crate::object::Dict;
 use crate::object::Name;
-use crate::object::dict::keys::{DECODE_PARMS, DP, F, FILTER, LENGTH, TYPE};
+use crate::object::dict::keys::{DECODE_PARMS, DP, F, FILTER, LENGTH, NAME, SMASK_IN_DATA, TYPE};
+use crate::object::number::InternalNumber;
 use crate::object::{Array, ObjectIdentifier};
-use crate::object::{Object, ObjectLike, ObjectRefLike};
+use crate::object::{Number, Object, ObjectLike, ObjectRefLike};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
-use crate::trivia::is_white_space_character;
+use crate::trivia::{is_eol_character, is_regular_character, is_white_space_character};
 use crate::util::{OptionLog, find_needle};
 use alloc::borrow::Cow;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{Debug, Formatter};
 use smallvec::SmallVec;
@@ -37,6 +39,7 @@ pub(crate) enum Incremental {
 pub struct Stream<'a> {
     dict: Dict<'a>,
     data: &'a [u8],
+    verified_endstream: bool,
 }
 
 impl PartialEq for Stream<'_> {
@@ -66,12 +69,37 @@ pub struct ImageDecodeParams {
 
 impl<'a> Stream<'a> {
     pub(crate) fn new(data: &'a [u8], dict: Dict<'a>) -> Self {
-        Self { dict, data }
+        Self {
+            dict,
+            data,
+            verified_endstream: false,
+        }
     }
 
     fn filters_and_params(&self) -> FiltersAndParams<'a> {
         let mut collected_filters = SmallVec::new();
         let mut collected_params = SmallVec::new();
+
+        // PdfCraft patch (30): `/DecodeParms` in either form, whichever form `/Filter` has: one filter
+        // in an array with a lone dictionary is an everyday spelling, and a lone dictionary is the
+        // first filter's. Read as the chain asks, so a long array costs no more than a short one.
+        let parms = self
+            .dict
+            .get::<Object<'_>>(DP)
+            .or_else(|| self.dict.get::<Object<'_>>(DECODE_PARMS));
+        let mut in_array = match &parms {
+            Some(Object::Array(a)) => Some(a.iter::<Object<'_>>()),
+            _ => None,
+        };
+        let mut lone = match parms {
+            Some(Object::Dict(d)) => Some(d),
+            _ => None,
+        };
+        let mut next_params = || {
+            lone.take()
+                .or_else(|| in_array.as_mut()?.next()?.into_dict())
+                .unwrap_or_default()
+        };
 
         if let Some(filter) = self
             .dict
@@ -79,32 +107,17 @@ impl<'a> Stream<'a> {
             .or_else(|| self.dict.get::<Name<'_>>(FILTER))
             .and_then(Filter::from_name)
         {
-            let params = self
-                .dict
-                .get::<Dict<'_>>(DP)
-                .or_else(|| self.dict.get::<Dict<'_>>(DECODE_PARMS))
-                .unwrap_or_default();
-
             collected_filters.push(filter);
-            collected_params.push(params);
+            collected_params.push(next_params());
         } else if let Some(filters) = self
             .dict
             .get::<Array<'_>>(F)
             .or_else(|| self.dict.get::<Array<'_>>(FILTER))
         {
             let filters = filters.iter::<Name<'_>>().map(Filter::from_name);
-            let mut params = self
-                .dict
-                .get::<Array<'_>>(DP)
-                .or_else(|| self.dict.get::<Array<'_>>(DECODE_PARMS))
-                .map(|a| a.iter::<Object<'_>>());
 
             for filter in filters {
-                let params = params
-                    .as_mut()
-                    .and_then(|p| p.next())
-                    .and_then(|p| p.into_dict())
-                    .unwrap_or_default();
+                let params = next_params();
 
                 if let Some(filter) = filter {
                     collected_filters.push(filter);
@@ -117,6 +130,20 @@ impl<'a> Stream<'a> {
             filters: collected_filters,
             params: collected_params,
         }
+    }
+
+    /// PdfCraft patch (30): the crypt filter the stream names for itself: `/Crypt` in its chain, its
+    /// name in that filter's parameters, or `/Identity` without one (ISO 32000-2 §7.4.10).
+    fn crypt_filter(&self) -> Option<String> {
+        let FiltersAndParams { filters, params } = self.filters_and_params();
+        // A chain longer than cos decodes names none there, so it names none here either:
+        // `pdfcraft_filters::MAX_CHAIN`, and `/Crypt`.
+        if filters.len() > 9 {
+            return None;
+        }
+        let i = filters.iter().position(|f| matches!(f, Filter::Crypt))?;
+        let name = params.get(i).and_then(|p| p.get::<Name<'_>>(NAME));
+        Some(name.map_or_else(|| "Identity".to_string(), |n| n.as_str().to_string()))
     }
 
     /// Return the raw, decrypted data of the stream.
@@ -132,9 +159,13 @@ impl<'a> Stream<'a> {
                 .map(|t| t.as_ref() != b"XRef")
                 .unwrap_or(true)
         {
+            let own = self.crypt_filter();
+            let target = own
+                .as_deref()
+                .map_or(DecryptionTarget::Stream, DecryptionTarget::NamedStream);
             Cow::Owned(
                 ctx.xref()
-                    .decrypt(self.obj_id(), self.data, DecryptionTarget::Stream)
+                    .decrypt(self.obj_id(), self.data, target)
                     // TODO: MAybe an error would be better?
                     .unwrap_or_default(),
             )
@@ -143,14 +174,38 @@ impl<'a> Stream<'a> {
         }
     }
 
+    /// Craft patch: whether the resolved `/Length` is the PDF integer zero and only whitespace
+    /// precedes a whole `endstream` token after its data starts. Unlike an empty [`Stream::raw_data`], which a
+    /// failed decryption also gives, or an empty payload recovered for a stream whose `/Length`
+    /// is missing, larger or unverified, this means there was nothing to decode.
+    pub(crate) fn is_declared_empty(&self) -> bool {
+        self.verified_endstream
+            && self.data.is_empty()
+            && matches!(self.dict.get::<Number>(LENGTH), Some(Number(InternalNumber::Integer(0))))
+    }
+
     /// Return the raw, underlying dictionary of the stream.
     pub fn dict(&self) -> &Dict<'a> {
         &self.dict
     }
 
-    /// The immutable ordinary-stream decode policy of this stream's document.
+    /// The immutable decode limits of this stream's document, for ordinary streams and images.
+    /// [`Stream::image_limits`] also applies the raise for an image's own data.
+    ///
+    /// For an inline image, these are the limits set on the content iterator that returned it
+    /// ([`UntypedIter::set_decode_limits`](crate::content::UntypedIter::set_decode_limits)), or the
+    /// default limits if none were set.
     pub fn decode_limits(&self) -> crate::DecodeLimits {
         self.dict.ctx().decode_limits()
+    }
+
+    /// Craft patch: the limits of this stream decoded as an image: its decode limits, raised by the
+    /// length of the stream's own data as stored in the file, before any filter
+    /// ([`DecodeLimits::for_image_data`](crate::DecodeLimits::for_image_data)). JBIG2 globals are a
+    /// stream of their own and do not count. Data without an `endstream` right after its `/Length`
+    /// bytes (whitespace apart) raises nothing: a search for its end can take in later objects.
+    pub fn image_limits(&self) -> crate::DecodeLimits {
+        self.decode_limits().for_image_data(if self.verified_endstream { self.data.len() } else { 0 })
     }
 
     /// Return the object identifier of the stream.
@@ -183,6 +238,9 @@ impl<'a> Stream<'a> {
 
     /// Return the decoded data of the stream.
     ///
+    /// The colors of a JPEG 2000 image with `/SMaskInData 2` are returned divided by its opacity,
+    /// with an exception for Indexed images that requires passing image parameters to [`Self::decoded_image`].
+    ///
     /// Note that the result of this method will not be cached, so calling it multiple
     /// times is expensive.
     pub fn decoded(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
@@ -192,11 +250,25 @@ impl<'a> Stream<'a> {
 
     /// Return the decoded data of the stream, and return image metadata
     /// if available.
+    ///
+    /// The colors of a JPEG 2000 image with `/SMaskInData 2` are returned divided by its opacity
+    /// unless the image parameters identify it as Indexed.
     pub fn decoded_image(
         &self,
         image_params: &ImageDecodeParams,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
-        self.decode_within(image_params, usize::MAX)
+        self.decoded_image_and_cut(image_params).0
+    }
+
+    /// Craft patch (cut images): [`Self::decoded_image`], and what a decode limit left out of the
+    /// data. A failed filter preserves any cut in its input.
+    pub fn decoded_image_and_cut(
+        &self,
+        image_params: &ImageDecodeParams,
+    ) -> (Result<FilterResult<'a>, DecodeFailure>, DecodeCut) {
+        let mut cut = DecodeCut::None;
+        let decoded = self.decode_within(image_params, usize::MAX, &mut cut);
+        (decoded, cut)
     }
 
     /// PdfCraft patch: the decoded data of the stream, for callers that budget what a page
@@ -204,8 +276,11 @@ impl<'a> Stream<'a> {
     /// this PDF's ordinary stream limit in any case), and a JBIG2 page that would decode past it
     /// is refused. A stream without filters is returned as it is; ASCIIHex and ASCII85 barely
     /// expand, and the other image codecs stop at their own pixel limits.
+    ///
+    /// The colors of a JPEG 2000 image with `/SMaskInData 2` are returned divided by its opacity,
+    /// with an exception for Indexed images that requires passing image parameters to [`Self::decoded_image`].
     pub fn decoded_within(&self, max: usize) -> Result<Cow<'a, [u8]>, DecodeFailure> {
-        self.decode_within(&ImageDecodeParams::default(), max)
+        self.decode_within(&ImageDecodeParams::default(), max, &mut DecodeCut::None)
             .map(|r| r.data)
     }
 
@@ -213,9 +288,10 @@ impl<'a> Stream<'a> {
         &self,
         image_params: &ImageDecodeParams,
         max: usize,
+        cut: &mut DecodeCut,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
         crate::cancel::check(self.dict.ctx().control()).ok_or(DecodeFailure::StreamDecode)?;
-        self.decode_raw_within(self.raw_data(), image_params, max)
+        self.decode_raw_within(self.raw_data(), image_params, max, cut)
     }
 
     /// PdfCraft patch: decode caller-supplied raw/decrypted bytes with the same filters and limits.
@@ -224,21 +300,77 @@ impl<'a> Stream<'a> {
         data: Cow<'a, [u8]>,
         max: usize,
     ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
-        self.decode_raw_within(data, &ImageDecodeParams::default(), max)
+        self.decode_raw_within(data, &ImageDecodeParams::default(), max, &mut DecodeCut::None)
             .map(|r| r.data)
     }
 
+    /// Craft patch (cut images): `cut`, [`DecodeCut::None`] at first, is set to what a limit left
+    /// out.
     fn decode_raw_within(
         &self,
         data: Cow<'a, [u8]>,
         image_params: &ImageDecodeParams,
         max: usize,
+        cut: &mut DecodeCut,
+    ) -> Result<FilterResult<'a>, DecodeFailure> {
+        self.apply_filters(data, image_params, max, cut, usize::MAX)
+    }
+
+    /// Craft patch (image masks and the soft mask): whether [`Self::decoded_image`] returns an opacity
+    /// with an image whose last filter is `JPXDecode` ([`ImageData::alpha`]). It reads the headers of
+    /// the data and decodes no samples. `None` when the headers show that the image can't be decoded, or
+    /// when a filter before that one fails.
+    pub fn image_has_opacity(&self, image_params: &ImageDecodeParams) -> Option<bool> {
+        let filters = self.filters_and_params().filters;
+        let last = filters.iter().rposition(|filter| !matches!(filter, Filter::Crypt));
+        let Some(last) = last.filter(|&last| matches!(filters[last], Filter::JpxDecode)) else {
+            return Some(false);
+        };
+        let data = self.apply_filters(self.raw_data(), image_params, usize::MAX, &mut DecodeCut::None, last).ok()?.data;
+        #[cfg(feature = "images")]
+        {
+            crate::filter::jpx::has_opacity(&data, image_params, self.limits_of(image_params).max_image_pixels(), self.jpx_opacity())
+        }
+        #[cfg(not(feature = "images"))]
+        {
+            let _ = data;
+            None
+        }
+    }
+
+    /// The limits for decoding with `image_params`. Craft patch: only an image of known size is read
+    /// past the document's own image limits.
+    fn limits_of(&self, image_params: &ImageDecodeParams) -> crate::DecodeLimits {
+        if image_params.width > 0 && image_params.height > 0 { self.image_limits() } else { self.decode_limits() }
+    }
+
+    /// What `/SMaskInData` says of the opacity in the data.
+    fn jpx_opacity(&self) -> JpxOpacity {
+        match self.dict.get::<u8>(SMASK_IN_DATA) {
+            Some(1) => JpxOpacity::Use,
+            Some(2) => JpxOpacity::Premultiplied,
+            _ => JpxOpacity::Ignore,
+        }
+    }
+
+    /// [`Self::decode_raw_within`] with the first `first` filters alone.
+    fn apply_filters(
+        &self,
+        data: Cow<'a, [u8]>,
+        image_params: &ImageDecodeParams,
+        max: usize,
+        cut: &mut DecodeCut,
+        first: usize,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
         let control = self.dict.ctx().control();
         crate::cancel::check(control).ok_or(DecodeFailure::StreamDecode)?;
         let filters_and_params = self.filters_and_params();
         crate::cancel::check(control).ok_or(DecodeFailure::StreamDecode)?;
-        let count = filters_and_params.filters.len();
+        // Craft patch: the filters up to the last one that changes the data. `/Crypt` is skipped below,
+        // so one at the end of the chain does not take the image limits from the filter before it.
+        let count = filters_and_params.filters.iter().rposition(|f| !matches!(f, Filter::Crypt)).map_or(0, |i| i + 1);
+        let limits = self.limits_of(image_params);
+        let jpx_opacity = self.jpx_opacity();
 
         let mut current: Option<FilterResult<'a>> = None;
 
@@ -247,11 +379,39 @@ impl<'a> Stream<'a> {
             .iter()
             .zip(filters_and_params.params.iter())
             .enumerate()
+            .take(first)
         {
-            // PdfCraft patch: see `filter::decode_limit`.
-            let limit = crate::filter::decode_limit(image_params, i + 1 == count, self.dict.ctx().decode_limits()).min(max);
-            let new = filter.apply(current.as_ref().map(|c| c.data.as_ref()).unwrap_or(&data), params, image_params, limit, self.dict.ctx().control())?;
-            current = Some(new);
+            // PdfCraft patch (30): `raw_data` decrypted the data, so there's nothing to undo, and a
+            // chain can name this thousands of times.
+            if matches!(filter, Filter::Crypt) {
+                continue;
+            }
+            // PdfCraft patch: see `Filter::output_limit`.
+            let limit = filter.output_limit(image_params, i + 1 == count, limits).min(max);
+            // PdfCraft patch: the last filter of an image produces its rows.
+            let rows = (i + 1 == count && image_params.height > 0)
+                .then(|| usize::try_from(image_params.height).ok())
+                .flatten();
+            let mut stopped = *cut != DecodeCut::None;
+            let new = filter.apply(
+                current.as_ref().map(|c| c.data.as_ref()).unwrap_or(&data),
+                params,
+                image_params,
+                limit,
+                limits.max_image_pixels(),
+                self.dict.ctx().control(),
+                rows,
+                jpx_opacity,
+                &mut stopped,
+            );
+            // Craft patch (cut images): a complete byte stream can clear a cut in its input.
+            *cut = match (*cut, filter) {
+                (_, _) if !stopped => DecodeCut::None,
+                (_, Filter::DctDecode | Filter::JpxDecode | Filter::Jbig2Decode) => DecodeCut::CodecInput,
+                (DecodeCut::None, _) => DecodeCut::End,
+                (before, _) => before,
+            };
+            current = Some(new?);
         }
 
         crate::cancel::check(control).ok_or(DecodeFailure::StreamDecode)?;
@@ -290,11 +450,20 @@ impl<'a> Readable<'a> for Stream<'a> {
         let offset = r.offset();
         parse_proper(r, &dict)
             .or_else(|| {
+                // PdfCraft patch (36): before searching on, which could reach a later object.
+                r.jump(offset);
+                parse_declared(r, &dict, true)
+            })
+            .or_else(|| {
                 crate::cancel::check(ctx.control())?;
                 warn!("failed to parse stream, trying to parse it manually");
 
                 r.jump(offset);
                 parse_fallback(r, &dict)
+            })
+            .or_else(|| {
+                r.jump(offset);
+                parse_declared(r, &dict, false)
             })
             .error_none("was unable to manually parse the stream")
     }
@@ -328,7 +497,8 @@ pub enum ImageColorSpace {
 
 /// Additional data that is extracted from some image streams.
 pub struct ImageData {
-    /// An optional alpha channel of the image.
+    /// An optional alpha channel of the image, with one 8-bit sample for each pixel whatever
+    /// `bits_per_component` is.
     pub alpha: Option<Vec<u8>>,
     /// The color space of the image.
     pub color_space: Option<ImageColorSpace>,
@@ -346,6 +516,22 @@ pub struct FilterResult<'a> {
     pub data: Cow<'a, [u8]>,
     /// Additional data that is extracted from JPX image streams.
     pub image_data: Option<ImageData>,
+}
+
+/// Craft patch (cut images): what a decode limit left out of a stream's decoded data.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodeCut {
+    /// Nothing: the limits left the decoded data intact. Any cut was past the end of a later
+    /// filter's stream.
+    None,
+    /// The end: a filter stopped at its limit with more to give. An image lost nothing when the
+    /// data still holds all of its samples.
+    End,
+    /// An unknown part: a limit cut the input to a JPEG, JPEG 2000 or JBIG2 decoder, or cut a JBIG2
+    /// image's globals. Those decoders fill in what they cannot read, so the data's length does
+    /// not show a loss.
+    CodecInput,
 }
 
 impl FilterResult<'_> {
@@ -379,8 +565,16 @@ fn parse_proper<'a>(r: &mut Reader<'a>, dict: &Dict<'a>) -> Option<Stream<'a>> {
     let data = r.read_bytes(length as usize)?;
     r.skip_white_spaces();
     r.forward_tag(b"endstream")?;
+    // PdfCraft patch (36): a whole token (ISO 32000-2 7.2.3), so a wrong `/Length` that stops
+    // before payload such as `endstreamer` does not end the stream there.
+    if r.tail().and_then(|t| t.first().copied()).is_some_and(is_regular_character) {
+        return None;
+    }
 
-    Some(Stream::new(data, dict.clone()))
+    Some(Stream {
+        verified_endstream: true,
+        ..Stream::new(data, dict.clone())
+    })
 }
 
 fn parse_fallback<'a>(r: &mut Reader<'a>, dict: &Dict<'a>) -> Option<Stream<'a>> {
@@ -406,7 +600,32 @@ fn parse_fallback<'a>(r: &mut Reader<'a>, dict: &Dict<'a>) -> Option<Stream<'a>>
     Some(Stream::new(data, dict.clone()))
 }
 
-fn find_endstream(data: &[u8], control: Option<&crate::cancel::Control>) -> Option<usize> {
+/// PdfCraft patch (36): a stream with no `endstream` after it, as a producer that writes
+/// `endstrea` leaves every stream, is the bytes its `/Length` gives, "how many bytes of the PDF
+/// file are used for the stream's data" (ISO 32000-2 7.3.8.2), as other readers take it. Neither
+/// [`parse_proper`] nor [`parse_fallback`] found it, so every font and page content of such a file
+/// was lost and its pages drew blank. Only a `/Length` the data holds is read.
+///
+/// With `at_an_end`, tried before [`parse_fallback`], the `/Length` must also end where the
+/// stream would ([`at_stream_end`]): before a whole `endstream`, before a misspelt one
+/// (`endstrea`) or `endobj` where the object ends too, or at the end of the data. Otherwise the search for `endstream` would run on into a later object and take its
+/// header and data as this stream's. Without it, tried last, after the search found no
+/// `endstream` in the rest of the data, so it doesn't search again.
+fn parse_declared<'a>(r: &mut Reader<'a>, dict: &Dict<'a>, at_an_end: bool) -> Option<Stream<'a>> {
+    let length = dict.get::<u32>(LENGTH)?;
+
+    r.skip_white_spaces_and_comments();
+    r.forward_tag(b"stream")?;
+    forward_stream_eol(r)?;
+    let data = r.read_bytes(usize::try_from(length).ok()?)?;
+    if at_an_end && !at_stream_end(r.tail().unwrap_or_default()) {
+        return None;
+    }
+
+    Some(Stream::new(data, dict.clone()))
+}
+
+fn find_endstream_raw(data: &[u8], control: Option<&crate::cancel::Control>) -> Option<usize> {
     const NEEDLE: &[u8] = b"endstream";
     if control.is_none() {
         return find_needle(data, NEEDLE);
@@ -422,8 +641,70 @@ fn find_endstream(data: &[u8], control: Option<&crate::cancel::Control>) -> Opti
     None
 }
 
+/// PdfCraft patch (36): the first `endstream` in `data` that is a whole token (ISO 32000-2
+/// 7.2.3), not the start of payload bytes such as `endstreamer`.
+fn find_endstream(data: &[u8], control: Option<&crate::cancel::Control>) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let at = from + find_endstream_raw(data.get(from..)?, control)?;
+        let end = at + b"endstream".len();
+        if !data.get(end).copied().is_some_and(is_regular_character) {
+            return Some(at);
+        }
+        from = end;
+    }
+}
+
+/// PdfCraft patch (36): whether `rest`, the data after a stream's `/Length` bytes, is where the
+/// stream ends. A whole `endstream` token is. A misspelt one (`endstrea`), an `endobj` with the
+/// `endstream` left out, or both, are only where the object ends as well, before the end of the
+/// data, another object's `N G obj` header, or `xref`, `trailer` or `startxref`: payload such as
+/// `endobj more`, where a wrong `/Length` stops, is not, and the search for `endstream` runs on.
+fn at_stream_end(rest: &[u8]) -> bool {
+    let rest = skip_trivia(rest);
+    if keyword(rest, b"endstream").is_some() {
+        return true;
+    }
+    let (rest, misspelt) = keyword(rest, b"endstrea").map_or((rest, false), |r| (skip_trivia(r), true));
+    let (rest, endobj) = keyword(rest, b"endobj").map_or((rest, false), |r| (skip_trivia(r), true));
+    if !(misspelt || endobj) {
+        return rest.is_empty();
+    }
+    rest.is_empty()
+        || [&b"xref"[..], b"trailer", b"startxref"].iter().any(|kw| keyword(rest, kw).is_some())
+        || object_header(rest)
+}
+
+/// Whether `rest` starts with an indirect object's `N G obj` header.
+fn object_header(rest: &[u8]) -> bool {
+    fn number(r: &[u8]) -> Option<&[u8]> {
+        let digits = r.iter().take_while(|b| b.is_ascii_digit()).count();
+        (digits > 0).then(|| skip_trivia(r.get(digits..).unwrap_or_default()))
+    }
+    number(rest).and_then(number).is_some_and(|r| keyword(r, b"obj").is_some())
+}
+
+/// What follows `kw` at the start of `data` when it is a whole token there.
+fn keyword<'a>(data: &'a [u8], kw: &[u8]) -> Option<&'a [u8]> {
+    data.strip_prefix(kw).filter(|tail| !tail.first().copied().is_some_and(is_regular_character))
+}
+
+/// `data` with leading white space and comments skipped.
+fn skip_trivia(mut data: &[u8]) -> &[u8] {
+    loop {
+        match data.first() {
+            Some(b) if is_white_space_character(*b) => data = data.get(1..).unwrap_or_default(),
+            Some(b'%') => {
+                let eol = data.iter().position(|b| is_eol_character(*b)).unwrap_or(data.len());
+                data = data.get(eol..).unwrap_or_default();
+            }
+            _ => return data,
+        }
+    }
+}
+
 fn trim_trailing_ascii_whitespace(data: &[u8], control: Option<&crate::cancel::Control>) -> Option<usize> {
-    let mut end = data.len();
+   let mut end = data.len();
     let mut checks = crate::cancel::Checkpoints::new(control);
 
     while data
@@ -464,6 +745,7 @@ mod tests {
     use crate::object::Stream;
     use crate::reader::Reader;
     use crate::reader::{ReaderContext, ReaderExt};
+    use alloc::vec::Vec;
 
     #[test]
     fn stream() {
@@ -551,6 +833,40 @@ mod tests {
                 .unwrap();
 
             assert_eq!(stream.data, b"abcdefghij");
+        }
+    }
+
+    /// PdfCraft patch (36): the bytes of the stream read from `data`, or `None`.
+    fn read_data(data: &[u8]) -> Option<Vec<u8>> {
+        Reader::new(data).read_with_context::<Stream<'_>>(&ReaderContext::dummy()).map(|s| s.data.to_vec())
+    }
+
+    /// PdfCraft patch (36, ISO 32000-2 7.3.8.2): a stream whose `endstream` is misspelt (`endstrea`)
+    /// or left out before `endobj` is its `/Length`, not the bytes up to a later object's `endstream`.
+    #[test]
+    fn a_stream_without_endstream_is_its_length_before_a_later_one() {
+        for end in ["endstrea\nendobj", "endobj"] {
+            let data = format!("<< /Length 5 >> stream\nHELLO\n{end}\n5 0 obj << /Length 5 >> stream\nWORLD\nendstream\nendobj\n");
+            assert_eq!(read_data(data.as_bytes()).as_deref(), Some(&b"HELLO"[..]), "{end:?}");
+        }
+        // No `/Length` the data holds, and nothing to search for: not a stream.
+        assert_eq!(read_data(b"<< /Length 99 >> stream\nHELLO\nendstrea"), None);
+        assert_eq!(read_data(b"<< >> stream\nHELLO\nendstrea"), None);
+    }
+
+    /// PdfCraft patch (36): a wrong `/Length` that stops before payload that begins like an end marker
+    /// does not end the stream there (a token runs on through regular characters, ISO 32000-2 7.2.3);
+    /// an `endobj` or `endstrea` the object does not end after (`endobj more`) does not either, while one
+    /// followed by another object's header, `trailer` or the end of the data does.
+    #[test]
+    fn a_stream_does_not_end_inside_a_longer_word() {
+        for word in ["endobject", "endstreak", "endstreamer", "endobj more", "endstrea more", "endstrea endobj more"] {
+            let data = format!("<< /Length 5 >> stream\nHELLO {word} more\nendstream\nendobj\n");
+            assert_eq!(read_data(data.as_bytes()), Some(format!("HELLO {word} more").into_bytes()), "{word}");
+        }
+        for end in ["endobj\n", "endstrea\n", "endstrea\nendobj\n%c\n", "endstrea\n6 0 obj << >> endobj\n", "endobj\ntrailer\n"] {
+            let data = format!("<< /Length 5 >> stream\nHELLO\n{end}");
+            assert_eq!(read_data(data.as_bytes()).as_deref(), Some(&b"HELLO"[..]), "{end:?}");
         }
     }
 }

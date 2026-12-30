@@ -1,0 +1,22 @@
+[package]
+name = "craft-xcf"
+description = "Bounded reader for GIMP XCF images, including gzip, bzip2 and XZ wrappers, with header, property, layer, channel and tile decoding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+thiserror = { workspace = true }
+
+crabz2 = { version = "=0.7.0", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "=0.23.0", default-features = false, features = ["std", "xz"] }
+
+[dev-dependencies]
+craft-testkit = { workspace = true }
+png = "0.18"

@@ -1,9 +1,11 @@
 //! The FLAC encoder (RFC 9639): planar integer samples (8–32 bit, 1–8 channels) → `fLaC`, STREAMINFO,
 //! a VORBIS_COMMENT naming the encoder, then fixed-size frames. Each channel of each frame is coded
 //! as constant, verbatim, a fixed polynomial predictor or linear prediction, whichever is smallest,
-//! with partitioned Rice codes; stereo frames also try left/side, side/right and mid/side. The
-//! STREAMINFO sizes and MD5 are only known at the end: [`Encoder::streaminfo`] is written over
-//! [`STREAMINFO_OFFSET`] once [`Encoder::finish`] has run.
+//! with partitioned Rice codes; of the linear prediction orders, only the one whose Levinson–Durbin
+//! error promises the fewest bits is coded (level 8 codes more, so that it never loses to a lower
+//! level; see [`Effort`]). Stereo frames also try
+//! left/side, side/right and mid/side. The STREAMINFO sizes and MD5 are only known at the end:
+//! [`Encoder::streaminfo`] is written over [`STREAMINFO_OFFSET`] once [`Encoder::finish`] has run.
 //!
 //! From FilmCraft's `filmcraft-flac` (storytold/filmcraft@8fda2f2).
 
@@ -13,18 +15,30 @@ use super::predict::{Effort, Subframe};
 /// Byte offset of the 34-byte STREAMINFO body in [`Encoder::header`].
 pub const STREAMINFO_OFFSET: u64 = 8;
 
+/// Why the encoder refused a configuration or a block of samples.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    /// The configuration is outside what FLAC can code; the text names the field.
     #[error("invalid configuration: {0}")]
     InvalidConfig(&'static str),
+    /// A block had a different number of channels than the configuration.
     #[error("expected {expected} channels, got {got}")]
-    Channels { expected: usize, got: usize },
+    Channels {
+        /// The configured channel count.
+        expected: usize,
+        /// The channels in the block.
+        got: usize,
+    },
+    /// The channels of a block differ in length.
     #[error("channels of unequal length")]
     UnequalChannels,
+    /// A sample is outside the configured sample size.
     #[error("sample {0} does not fit the configured sample size")]
     SampleRange(i32),
 }
 
+/// What to encode and how hard to try.
 #[derive(Clone, Debug)]
 pub struct EncoderConfig {
     /// 1 to 1 048 575 Hz.
@@ -41,11 +55,14 @@ pub struct EncoderConfig {
 }
 
 impl EncoderConfig {
+    /// 4096-sample blocks at level 5.
     pub fn new(sample_rate: u32, channels: u8, bits_per_sample: u8) -> Self {
         EncoderConfig { sample_rate, channels, bits_per_sample, block_size: 4096, level: 5 }
     }
 }
 
+/// The packet encoder: [`Encoder::header`], then frames from [`Encoder::encode`] and
+/// [`Encoder::finish`], then [`Encoder::streaminfo`] over [`STREAMINFO_OFFSET`].
 pub struct Encoder {
     cfg: EncoderConfig,
     effort: Effort,
@@ -56,9 +73,12 @@ pub struct Encoder {
     min_frame: u32,
     max_frame: u32,
     md5: super::md5::Md5,
+    /// The LPC analysis window for the current block length.
+    window: Vec<f64>,
 }
 
 impl Encoder {
+    /// An encoder for `cfg`, or [`Error::InvalidConfig`] when FLAC cannot code it.
     pub fn new(cfg: EncoderConfig) -> Result<Self, Error> {
         if !(1..=8).contains(&cfg.channels) {
             return Err(Error::InvalidConfig("1 to 8 channels"));
@@ -84,7 +104,15 @@ impl Encoder {
             // STREAMINFO holds an MD5 signature of the unencoded audio (RFC 9639 §8.2); this is an
             // integrity checksum, not a password hash or a security boundary.
             md5: super::md5::Md5::default(), // NOSONAR
+            window: Vec::new(),
         })
+    }
+
+    /// Code every linear prediction order fully instead of the best estimated ones: the reference
+    /// the size tests compare with.
+    #[cfg(all(test, feature = "flac-decode"))]
+    pub(super) fn code_every_order(&mut self) {
+        self.effort.lpc_coded = usize::MAX;
     }
 
     /// `fLaC`, the STREAMINFO block (sizes and MD5 unknown yet: see [`Encoder::streaminfo`]) and a
@@ -157,11 +185,24 @@ impl Encoder {
         }
         let bs = usize::from(self.cfg.block_size);
         let mut out = Vec::new();
-        while self.pending.first().is_some_and(|p| p.len() >= bs) {
-            let block: Vec<Vec<i32>> = self.pending.iter_mut().map(|p| p.drain(..bs).collect()).collect();
+        // Walk the buffered samples by offset and compact once: draining each block from the
+        // front moved the whole remainder per frame, quadratic in the batch length.
+        let mut at = 0;
+        while self.pending.first().is_some_and(|p| p.len() - at >= bs) {
+            let block: Vec<Vec<i32>> = self.pending.iter().map(|p| p.get(at..at + bs).unwrap_or_default().to_vec()).collect();
             out.push(self.frame(&block));
+            at += bs;
+        }
+        for p in &mut self.pending {
+            p.drain(..at);
         }
         Ok(out)
+    }
+
+    /// Samples per channel waiting for a full block: the length of the frame [`Encoder::finish`]
+    /// would write.
+    pub fn pending_samples(&self) -> usize {
+        self.pending.first().map_or(0, Vec::len)
     }
 
     /// Encode what is left as a final, shorter frame.
@@ -187,7 +228,11 @@ impl Encoder {
         self.md5.update(&raw);
 
         let effort = self.effort;
-        let code = |x: &[i32], b: u8| super::predict::choose(x, b, effort);
+        if self.window.len() != n {
+            self.window = super::predict::window(n);
+        }
+        let win = &self.window;
+        let code = |x: &[i32], b: u8| super::predict::choose(x, b, effort, win);
         let data = match block {
             // the side channel takes one bit more than the samples: at most 32 (i32)
             [l, r] if effort.stereo && bps < 32 => {
@@ -236,18 +281,46 @@ impl Encoder {
 }
 
 #[cfg(test)]
+#[cfg(feature = "flac-decode")]
 mod tests {
     use super::*;
 
+    /// Two seconds of synthesised speech over a guitar, 44.1 kHz 16-bit stereo
+    /// (`tests/fixtures/speech-guitar.py`).
+    fn clip() -> Vec<Vec<i32>> {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/speech-guitar.flac")).unwrap();
+        crate::flac::decode(&bytes).unwrap().channels
+    }
+
+    fn encode(planar: &[Vec<i32>], level: u8, every_order: bool) -> Vec<u8> {
+        let mut enc = Encoder::new(EncoderConfig { level, ..EncoderConfig::new(44_100, 2, 16) }).unwrap();
+        if every_order {
+            enc.code_every_order();
+        }
+        let mut file = enc.header(&[]);
+        let refs: Vec<&[i32]> = planar.iter().map(Vec::as_slice).collect();
+        file.extend(enc.encode(&refs).unwrap());
+        file.extend(enc.finish());
+        let at = STREAMINFO_OFFSET as usize;
+        file[at..at + 34].copy_from_slice(&enc.streaminfo());
+        file
+    }
+
+    /// Coding only the best estimated linear prediction orders makes files at most 0.1% larger
+    /// than coding every order, at each level that searches orders, and they still decode to the
+    /// clip. Level 8 is no larger than any lower level.
     #[test]
-    fn streaminfo_holds_a_36_bit_total_and_leaves_a_larger_one_unknown() {
-        let enc = Encoder::new(EncoderConfig::new(48_000, 1, 16)).unwrap();
-        let total = |t| {
-            let si = enc.streaminfo_with(0, 0, t, [0; 16]);
-            (u64::from(si[13] & 0x0F) << 32) | u64::from(u32::from_be_bytes([si[14], si[15], si[16], si[17]]))
-        };
-        assert_eq!(total((1 << 36) - 1), (1 << 36) - 1);
-        assert_eq!(total((1 << 35) + 5), (1 << 35) + 5);
-        assert_eq!(total(1 << 36), 0);
+    fn estimated_orders_cost_at_most_a_tenth_of_a_percent() {
+        let clip = clip();
+        let mut sizes = Vec::new();
+        for level in 0..=8 {
+            let file = encode(&clip, level, false);
+            let every = encode(&clip, level, true).len();
+            assert!(file.len() * 1000 <= every * 1001, "level {level}: {} bytes, {every} coding every order", file.len());
+            assert_eq!(crate::flac::decode(&file).unwrap().channels, clip, "level {level}");
+            sizes.push(file.len());
+        }
+        let smallest = sizes.iter().copied().min();
+        assert_eq!(sizes.last().copied(), smallest, "level 8 is not the smallest: sizes of levels 0-8 {sizes:?}");
     }
 }

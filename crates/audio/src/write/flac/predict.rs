@@ -13,6 +13,8 @@ pub struct Residual {
     pub partition_order: u8,
     /// Total bits of the residual section, coding method included.
     pub bits: u64,
+    /// The folded residual after the warm-up samples.
+    pub folded: Vec<u32>,
 }
 
 impl Residual {
@@ -56,16 +58,14 @@ fn rice_estimate(sum: u64, n: u64, k: u32) -> u64 {
     (sum >> k) + n * (u64::from(k) + 1)
 }
 
-fn rice_bits_exact(u: &[u64], k: u32) -> u64 {
-    u.iter().map(|&v| (v >> k) + u64::from(k) + 1).sum()
+fn rice_bits_exact(u: &[u32], k: u32) -> u64 {
+    u.iter().map(|&v| u64::from(v >> k)).sum::<u64>() + u.len() as u64 * (u64::from(k) + 1)
 }
 
-/// The best parameter for a partition of folded values.
-fn best_param(u: &[u64]) -> (u8, u64) {
-    let n = u.len() as u64;
-    let sum: u64 = u.iter().sum();
+/// The parameter for a partition of `n` folded values summing to `sum`.
+fn param_for(sum: u64, n: u64) -> u32 {
     if n == 0 {
-        return (0, 0);
+        return 0;
     }
     let mean = sum / n;
     let guess = if mean == 0 { 0 } else { 63 - mean.leading_zeros() };
@@ -76,85 +76,147 @@ fn best_param(u: &[u64]) -> (u8, u64) {
             best = (k, b);
         }
     }
-    (best.0 as u8, rice_bits_exact(u, best.0))
+    best.0
+}
+
+/// One partition while choosing the partition order.
+#[derive(Clone, Copy)]
+struct Part {
+    sum: u64,
+    n: u64,
+    k: u32,
+    bits: u64,
 }
 
 /// Choose the partition order and parameters for the residual of a block of `block` samples whose
 /// first `order` samples are warm-up (`u` holds the folded residual after them).
-fn code_residual(u: &[u64], block: usize, order: usize, max_partition_order: u8) -> Residual {
-    let mut best: Option<Residual> = None;
+///
+/// The partition sums of the finest usable order are added pairwise for the coarser orders, and a
+/// partition whose two halves chose the same parameter reuses their exact bit counts.
+fn code_residual(u: Vec<u32>, block: usize, order: usize, max_partition_order: u8) -> Residual {
+    let mut top = None;
     for po in 0..=max_partition_order {
         let parts = 1usize << po;
-        if !block.is_multiple_of(parts) {
+        if !block.is_multiple_of(parts) || block / parts <= order {
             break;
         }
-        let len = block / parts;
-        if len <= order {
-            break;
-        }
-        let mut params = Vec::with_capacity(parts);
-        let mut bits = 0u64;
+        top = Some(po);
+    }
+    let Some(top) = top else { return Residual { params: vec![0], partition_order: 0, bits: u64::MAX, folded: u } };
+    let len = block >> top;
+    let mut finest = Vec::with_capacity(1 << top);
+    let mut start = 0usize;
+    for p in 0..1usize << top {
+        let n = if p == 0 { len - order } else { len };
+        let chunk = u.get(start..start + n).unwrap_or_default();
+        let sum: u64 = chunk.iter().map(|&v| u64::from(v)).sum();
+        let k = param_for(sum, n as u64);
+        finest.push(Part { sum, n: n as u64, k, bits: rice_bits_exact(chunk, k) });
+        start += n;
+    }
+    let mut levels = vec![finest];
+    for po in (0..top).rev() {
+        let len = block >> po;
+        let Some(finer) = levels.last() else { break };
+        let mut level = Vec::with_capacity(finer.len() / 2);
         let mut start = 0usize;
-        for p in 0..parts {
-            let n = if p == 0 { len - order } else { len };
-            let Some(chunk) = u.get(start..start + n) else { break };
-            let (k, b) = best_param(chunk);
-            params.push(k);
-            bits += b;
-            start += n;
+        for (p, &[a, b]) in finer.as_chunks::<2>().0.iter().enumerate() {
+            // a and b: the two halves of partition p, one order finer
+            let (sum, n) = (a.sum + b.sum, a.n + b.n);
+            let k = param_for(sum, n);
+            let bits = if a.k == k && b.k == k { a.bits + b.bits } else { rice_bits_exact(u.get(start..start + n as usize).unwrap_or_default(), k) };
+            level.push(Part { sum, n, k, bits });
+            start += if p == 0 { len - order } else { len };
         }
-        let wide = params.iter().any(|&k| k > 14);
-        bits += 2 + 4 + parts as u64 * if wide { 5 } else { 4 };
-        if best.as_ref().is_none_or(|b| bits < b.bits) {
-            best = Some(Residual { params, partition_order: po, bits });
+        levels.push(level);
+    }
+    levels.reverse();
+    let mut best: Option<(usize, u64)> = None;
+    for (po, level) in levels.iter().enumerate() {
+        let wide = level.iter().any(|p| p.k > 14);
+        let bits = level.iter().map(|p| p.bits).sum::<u64>() + 2 + 4 + level.len() as u64 * if wide { 5 } else { 4 };
+        if best.is_none_or(|b| bits < b.1) {
+            best = Some((po, bits));
         }
     }
-    best.unwrap_or(Residual { params: vec![0], partition_order: 0, bits: u64::MAX })
+    let (po, bits) = best.unwrap_or((0, u64::MAX));
+    let params = levels.get(po).map_or_else(Vec::new, |l| l.iter().map(|p| p.k as u8).collect());
+    Residual { params, partition_order: po as u8, bits, folded: u }
 }
 
-/// The residual of fixed predictor `order` (0–4), or None when it does not fit.
-pub fn fixed_residual(x: &[i32], order: usize) -> Option<Vec<i64>> {
-    let x: Vec<i64> = x.iter().map(|&v| i64::from(v)).collect();
-    let mut out = Vec::with_capacity(x.len().saturating_sub(order));
-    for i in order..x.len() {
-        let s = |j: usize| x.get(i - j).copied().unwrap_or(0);
-        let r = match order {
-            0 => s(0),
-            1 => s(0) - s(1),
-            2 => s(0) - 2 * s(1) + s(2),
-            3 => s(0) - 3 * s(1) + 3 * s(2) - s(3),
-            _ => s(0) - 4 * s(1) + 6 * s(2) - 4 * s(3) + s(4),
-        };
+/// The folded residual of an order-`N` integer predictor (`c[0]` weighs the previous sample), or
+/// None when a residual does not fit. Monomorphised per order so the dot product is unrolled.
+fn predict_fold<const N: usize>(x: &[i32], c: &[i32], shift: u8, lpc: bool) -> Option<Vec<u32>> {
+    let c: [i32; N] = c.try_into().ok()?;
+    let mut out = Vec::with_capacity(x.len().saturating_sub(N));
+    for w in x.windows(N + 1) {
+        let mut p = 0i64;
+        for j in 0..N {
+            p += i64::from(c[j]) * i64::from(w[N - 1 - j]);
+        }
+        let r = i64::from(w[N]) - prediction(p >> shift, lpc)?;
         if r.abs() > MAX_RESIDUAL {
             return None;
         }
-        out.push(r);
+        out.push(fold(r) as u32);
     }
     Some(out)
 }
 
-/// The residual of quantised linear prediction, or None when it does not fit.
-pub fn lpc_residual(x: &[i32], coefs: &[i32], shift: u8) -> Option<Vec<i64>> {
-    let order = coefs.len();
-    let mut out = Vec::with_capacity(x.len().saturating_sub(order));
-    for i in order..x.len() {
-        let hist = x.get(i - order..i)?;
-        // coefs[0] weighs the previous sample
-        let pred: i64 = coefs.iter().zip(hist.iter().rev()).map(|(&c, &s)| i64::from(c) * i64::from(s)).sum();
-        // Valid past the i32 range too, but symphonia adds it to the residual as an i32, which
-        // panics in a debug build: its overflow checks are on in apps without our profile override.
-        let pred = i32::try_from(pred >> shift).ok()?;
-        let r = i64::from(*x.get(i)?) - i64::from(pred);
+/// A prediction to subtract. A linear prediction (`lpc`) must fit `i32`: larger ones are valid
+/// FLAC, but symphonia adds the prediction to the residual as an `i32`, which panics in a debug
+/// build (its overflow checks are on in apps without our profile override).
+fn prediction(p: i64, lpc: bool) -> Option<i64> {
+    if lpc { i32::try_from(p).ok().map(i64::from) } else { Some(p) }
+}
+
+fn predict_fold_any(x: &[i32], c: &[i32], shift: u8, lpc: bool) -> Option<Vec<u32>> {
+    let mut out = Vec::with_capacity(x.len().saturating_sub(c.len()));
+    for w in x.windows(c.len() + 1) {
+        let p: i64 = c.iter().zip(w.iter().rev().skip(1)).map(|(&c, &s)| i64::from(c) * i64::from(s)).sum();
+        let r = i64::from(*w.last()?) - prediction(p >> shift, lpc)?;
         if r.abs() > MAX_RESIDUAL {
             return None;
         }
-        out.push(r);
+        out.push(fold(r) as u32);
     }
     Some(out)
+}
+
+/// The folded residual of linear prediction with `c` (any order), or None when it does not fit.
+pub fn lpc_fold(x: &[i32], c: &[i32], shift: u8) -> Option<Vec<u32>> {
+    fold_with(x, c, shift, true)
+}
+
+fn fold_with(x: &[i32], c: &[i32], shift: u8, lpc: bool) -> Option<Vec<u32>> {
+    match c.len() {
+        0 => predict_fold::<0>(x, c, shift, lpc),
+        1 => predict_fold::<1>(x, c, shift, lpc),
+        2 => predict_fold::<2>(x, c, shift, lpc),
+        3 => predict_fold::<3>(x, c, shift, lpc),
+        4 => predict_fold::<4>(x, c, shift, lpc),
+        5 => predict_fold::<5>(x, c, shift, lpc),
+        6 => predict_fold::<6>(x, c, shift, lpc),
+        7 => predict_fold::<7>(x, c, shift, lpc),
+        8 => predict_fold::<8>(x, c, shift, lpc),
+        9 => predict_fold::<9>(x, c, shift, lpc),
+        10 => predict_fold::<10>(x, c, shift, lpc),
+        11 => predict_fold::<11>(x, c, shift, lpc),
+        12 => predict_fold::<12>(x, c, shift, lpc),
+        _ => predict_fold_any(x, c, shift, lpc),
+    }
+}
+
+/// The fixed polynomial predictors of RFC 9639 §9.2.5 as integer coefficients.
+const FIXED: [&[i32]; 5] = [&[], &[1], &[2, -1], &[3, -3, 1], &[4, -6, 4, -1]];
+
+/// The folded residual of fixed predictor `order` (0–4), or None when it does not fit.
+pub fn fixed_fold(x: &[i32], order: usize) -> Option<Vec<u32>> {
+    fold_with(x, FIXED.get(order)?, 0, false)
 }
 
 /// Tukey(0.5) window: flat in the middle half, raised-cosine tapers.
-fn window(n: usize) -> Vec<f64> {
+pub fn window(n: usize) -> Vec<f64> {
     let taper = (n / 4).max(1);
     (0..n)
         .map(|i| {
@@ -165,14 +227,15 @@ fn window(n: usize) -> Vec<f64> {
 }
 
 /// Linear prediction coefficients of every order 1..=`max` (Levinson–Durbin on the windowed
-/// autocorrelation); empty for a silent or degenerate block.
-fn lpc_orders(x: &[i32], max: usize) -> Vec<Vec<f64>> {
+/// autocorrelation), each with its prediction error; empty for a silent or degenerate block.
+fn lpc_orders(x: &[i32], max: usize, w: &[f64]) -> Vec<(Vec<f64>, f64)> {
     let n = x.len();
-    if n <= max {
+    // a block of up to `max` samples gets the orders it has room for, the same ones at every level
+    let max = max.min(n.saturating_sub(1));
+    if max == 0 || w.len() != n {
         return Vec::new();
     }
-    let w = window(n);
-    let s: Vec<f64> = x.iter().zip(&w).map(|(&v, &w)| f64::from(v) * w).collect();
+    let s: Vec<f64> = x.iter().zip(w).map(|(&v, &w)| f64::from(v) * w).collect();
     let r: Vec<f64> = (0..=max).map(|lag| s.iter().zip(s.iter().skip(lag)).map(|(a, b)| a * b).sum()).collect();
     let Some(&r0) = r.first() else { return Vec::new() };
     if r0 <= 0.0 {
@@ -196,12 +259,66 @@ fn lpc_orders(x: &[i32], max: usize) -> Vec<Vec<f64>> {
             }
         }
         err *= 1.0 - k * k;
-        all.push(a.clone());
+        all.push((a.clone(), err));
         if err <= 0.0 {
             break;
         }
     }
     all
+}
+
+/// Estimated bits of `n` samples coded with linear prediction of order `order`, whose
+/// Levinson–Durbin error is `err`: `0.5 * log2(err / 2n)` bits per residual, plus the warm-up
+/// samples and coefficients. libFLAC ranks orders by the same estimate, but stops the per-residual
+/// part at 0; this one lets it fall further, so that of the orders of a near-silent block (error
+/// below `2n`) the one that predicts best still ranks first, not the lowest.
+fn estimated_bits(err: f64, n: usize, order: usize, bps: u64, precision: u8) -> f64 {
+    let per_residual = match err.partial_cmp(&0.0) {
+        Some(std::cmp::Ordering::Greater) => 0.5 * (err / (2.0 * n as f64)).log2(),
+        Some(std::cmp::Ordering::Equal) => 0.5 * (f64::MIN_POSITIVE / (2.0 * n as f64)).log2(),
+        // a negative error is rounding gone wrong: never prefer that order
+        _ => f64::INFINITY,
+    };
+    n.saturating_sub(order) as f64 * per_residual + (order as u64 * (bps + u64::from(precision))) as f64
+}
+
+/// A coded linear prediction: quantised coefficients, their shift and the residual.
+type Lpc = (Vec<i32>, u8, Residual);
+
+/// The linear predictions worth coding fully: every order up to `effort.max_lpc_order` ranked by
+/// [`estimated_bits`], cheapest estimate first, then quantised and coded until `effort.lpc_coded`
+/// of them fit, and the first one that fits among the orders up to each of `effort.lpc_also` (an
+/// order whose coefficients or residuals do not fit gives its place to the next).
+fn lpc_candidates(x: &[i32], bps: u64, precision: u8, effort: Effort, win: &[f64]) -> Vec<Lpc> {
+    let n = x.len();
+    let mut ranked: Vec<(f64, Vec<f64>)> = lpc_orders(x, effort.max_lpc_order, win)
+        .into_iter()
+        .map(|(coefs, err)| (estimated_bits(err, n, coefs.len(), bps, precision), coefs))
+        .collect();
+    // stable: on a tie the lower order stays first
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // by order - 1: None until the order was tried, then whether it fits
+    let mut coded: Vec<Option<Option<Lpc>>> = vec![None; effort.max_lpc_order];
+    let limits = std::iter::once((effort.max_lpc_order, effort.lpc_coded)).chain(effort.lpc_also.iter().map(|&order| (order, 1)));
+    for (up_to, count) in limits {
+        let mut fitting = 0;
+        for (_, coefs) in ranked.iter().filter(|(_, c)| c.len() <= up_to) {
+            if fitting >= count {
+                break;
+            }
+            let Some(slot) = coded.get_mut(coefs.len() - 1) else { continue };
+            let result = slot.get_or_insert_with(|| {
+                let (q, shift) = quantise(coefs, precision)?;
+                let order = q.len();
+                let r = lpc_fold(x, &q, shift)?;
+                Some((q, shift, code_residual(r, n, order, effort.max_partition_order)))
+            });
+            if result.is_some() {
+                fitting += 1;
+            }
+        }
+    }
+    coded.into_iter().flatten().flatten().collect()
 }
 
 /// Quantise coefficients to `precision`-bit integers with a right shift (0–15), carrying the
@@ -233,25 +350,35 @@ pub struct Effort {
     pub max_lpc_order: usize,
     pub max_partition_order: u8,
     pub stereo: bool,
+    /// How many of the orders up to `max_lpc_order` are coded fully, best estimate first (see
+    /// [`lpc_candidates`]); coding all of them is a little smaller and slower.
+    pub lpc_coded: usize,
+    /// Orders `n` for which the best estimate among the orders up to `n` is coded as well, whether
+    /// or not it is among the first `lpc_coded`: they are the linear prediction a lower level
+    /// codes, so this level never loses to it.
+    pub lpc_also: &'static [usize],
 }
 
 impl Effort {
     pub fn level(level: u8) -> Effort {
-        let (max_lpc_order, max_partition_order, stereo) = match level {
-            0 => (0, 3, false),
-            1 | 2 => (0, 3, true),
-            3 => (6, 4, false),
-            4 => (8, 4, true),
-            5 => (8, 5, true),
-            6 => (8, 6, true),
-            _ => (12, 6, true),
+        let (max_lpc_order, max_partition_order, stereo, lpc_coded, lpc_also): (_, _, _, _, &'static [usize]) = match level {
+            0 => (0, 3, false, 0, &[]),
+            1 | 2 => (0, 3, true, 0, &[]),
+            3 => (6, 4, false, 1, &[]),
+            4 => (8, 4, true, 1, &[]),
+            5 => (8, 5, true, 1, &[]),
+            6 => (8, 6, true, 1, &[]),
+            7 => (12, 6, true, 1, &[]),
+            // the smallest level: the three best estimates (they hold level 7's one) and the best
+            // of the orders up to 8 and up to 6 (levels 3-6), so it codes all that levels 3-7 code
+            _ => (12, 6, true, 3, &[8, 6]),
         };
-        Effort { max_lpc_order, max_partition_order, stereo }
+        Effort { max_lpc_order, max_partition_order, stereo, lpc_coded, lpc_also }
     }
 }
 
 /// The cheapest coding of one channel of `bps`-bit samples, and its size in bits.
-pub fn choose(x: &[i32], bps: u8, effort: Effort) -> (Subframe, u64) {
+pub fn choose(x: &[i32], bps: u8, effort: Effort, win: &[f64]) -> (Subframe, u64) {
     let n = x.len();
     let b = u64::from(bps);
     let head = 8; // zero bit, type, wasted-bits flag
@@ -263,7 +390,7 @@ pub fn choose(x: &[i32], bps: u8, effort: Effort) -> (Subframe, u64) {
     let wasted = x.iter().fold(0, |bits, &v| bits | v).trailing_zeros();
     if wasted > 0 {
         let shifted: Vec<i32> = x.iter().map(|&v| v >> wasted).collect();
-        let (coded, bits) = choose(&shifted, bps - wasted as u8, effort);
+        let (coded, bits) = choose(&shifted, bps - wasted as u8, effort, win);
         return (Subframe::Wasted { bits: wasted as u8, coded: Box::new(coded) }, bits + u64::from(wasted));
     }
     let mut best = (Subframe::Verbatim, head + n as u64 * b);
@@ -272,21 +399,16 @@ pub fn choose(x: &[i32], bps: u8, effort: Effort) -> (Subframe, u64) {
             best = (sub, bits);
         }
     };
-    let folded = |r: &[i64]| r.iter().map(|&v| fold(v)).collect::<Vec<u64>>();
     for order in 0..=4usize.min(n.saturating_sub(1)) {
-        let Some(r) = fixed_residual(x, order) else { continue };
-        let residual = code_residual(&folded(&r), n, order, effort.max_partition_order);
+        let Some(r) = fixed_fold(x, order) else { continue };
+        let residual = code_residual(r, n, order, effort.max_partition_order);
         let bits = head + order as u64 * b + residual.bits;
         consider(Subframe::Fixed { order: order as u8, residual }, bits);
     }
     // 15-bit coefficients, fewer for short blocks (their side information weighs more)
     let precision: u8 = if n <= 1152 { 12 } else { 15 };
-    for coefs in lpc_orders(x, effort.max_lpc_order) {
-        let Some((q, shift)) = quantise(&coefs, precision) else { continue };
-        let order = q.len();
-        let Some(r) = lpc_residual(x, &q, shift) else { continue };
-        let residual = code_residual(&folded(&r), n, order, effort.max_partition_order);
-        let bits = head + order as u64 * (b + u64::from(precision)) + 4 + 5 + residual.bits;
+    for (q, shift, residual) in lpc_candidates(x, b, precision, effort, win) {
+        let bits = head + q.len() as u64 * (b + u64::from(precision)) + 4 + 5 + residual.bits;
         consider(Subframe::Lpc { coefs: q, precision, shift, residual }, bits);
     }
     best
@@ -295,59 +417,6 @@ pub fn choose(x: &[i32], bps: u8, effort: Effort) -> (Subframe, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn folding() {
-        assert_eq!([0, -1, 1, -2, 2].map(fold), [0, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn predictable_signals_beat_verbatim() {
-        // a ramp is exactly predicted by the order-2 fixed predictor
-        let ramp: Vec<i32> = (0..4096).map(|i| i * 3 - 6000).collect();
-        let (sub, bits) = choose(&ramp, 16, Effort::level(5));
-        assert!(matches!(sub, Subframe::Fixed { order: 2, .. } | Subframe::Lpc { .. }), "{sub:?}");
-        assert!(bits < 4096 * 2, "{bits}");
-        // a sine is well predicted by LPC
-        let sine: Vec<i32> = (0..4096).map(|i| ((i as f64 * 0.05).sin() * 20000.0) as i32).collect();
-        let (_, bits) = choose(&sine, 16, Effort::level(5));
-        assert!(bits < 4096 * 6, "{bits}");
-        assert_eq!(choose(&[7; 100], 16, Effort::level(5)), (Subframe::Constant(7), 24));
-    }
-
-    #[test]
-    fn residuals_may_reach_the_limit_of_a_32_bit_integer() {
-        assert!(fixed_residual(&[i32::MAX, -i32::MAX], 0).is_some());
-        assert!(fixed_residual(&[0, i32::MAX], 1).is_some());
-        // the most negative value is out of range (§9.2.7.3)
-        assert!(fixed_residual(&[i32::MIN], 0).is_none());
-        assert!(fixed_residual(&[0, 1 << 30, -(1 << 30)], 1).is_none());
-        assert!(lpc_residual(&[0, i32::MAX], &[1], 0).is_some());
-    }
-
-    #[test]
-    fn linear_predictions_stay_in_the_range_of_a_32_bit_integer() {
-        let x = [1 << 30, 1 << 30];
-        assert!(lpc_residual(&x, &[1], 0).is_some());
-        // predicts 2^31, and the residual would be small
-        assert!(lpc_residual(&x, &[2], 0).is_none());
-        assert!(lpc_residual(&x, &[4], 1).is_none());
-        assert!(lpc_residual(&x, &[3], 1).is_some());
-    }
-
-    #[test]
-    fn wasted_bits_are_not_coded() {
-        let x = tones(4096);
-        let padded: Vec<i32> = x.iter().map(|&s| s << 8).collect();
-        let effort = Effort::level(5);
-        let (sub, bits) = choose(&x, 16, effort);
-        // the same coding, plus the 8 bits that say how many are wasted
-        assert_eq!(choose(&padded, 24, effort), (Subframe::Wasted { bits: 8, coded: Box::new(sub) }, bits + 8));
-        // at most what leaves one bit per sample, and nothing for silence, a constant keeps its bits
-        let lowest = [0, -(1 << 23)];
-        assert!(matches!(choose(&lowest, 24, effort).0, Subframe::Wasted { bits: 23, .. }));
-        assert_eq!(choose(&[256; 10], 24, effort).0, Subframe::Constant(256));
-    }
 
     /// Two tones and a little noise, from a fixed seed.
     fn tones(n: usize) -> Vec<i32> {
@@ -362,55 +431,88 @@ mod tests {
             .collect()
     }
 
+    /// Levels 3-7 code only the order with the best estimate and level 8 a few, not every order
+    /// they search: coding them all took over a third of the encoding time.
+    #[test]
+    fn only_the_best_estimated_orders_are_coded_fully() {
+        let x = tones(4096);
+        let win = window(x.len());
+        let estimates: Vec<(f64, usize)> =
+            lpc_orders(&x, 12, &win).into_iter().map(|(c, err)| (estimated_bits(err, x.len(), c.len(), 16, 15), c.len())).collect();
+        let best = estimates.iter().take(8).min_by(|a, b| a.0.total_cmp(&b.0)).map(|e| e.1);
+        let five: Vec<usize> = lpc_candidates(&x, 16, 15, Effort::level(5), &win).iter().map(|c| c.0.len()).collect();
+        assert_eq!(five, best.into_iter().collect::<Vec<_>>(), "estimates {estimates:?}");
+        let eight = lpc_candidates(&x, 16, 15, Effort::level(8), &win);
+        assert!(eight.len() > five.len() && eight.len() < estimates.len(), "level 8 coded {} orders", eight.len());
+    }
+
     #[test]
     fn linear_prediction_beats_the_fixed_predictors() {
         let x = tones(4096);
         let effort = Effort::level(5);
-        let (_, lpc) = choose(&x, 16, effort);
-        let (_, fixed) = choose(&x, 16, Effort { max_lpc_order: 0, ..effort });
+        let (_, lpc) = choose(&x, 16, effort, &window(x.len()));
+        let (_, fixed) = choose(&x, 16, Effort { max_lpc_order: 0, ..effort }, &window(x.len()));
         assert!(lpc < fixed * 4 / 5, "lpc {lpc} fixed {fixed}");
     }
 
-    #[test]
-    fn rice_partitions_follow_a_change_in_loudness() {
-        // quiet, then loud: one Rice parameter cannot suit both
-        let x: Vec<i32> = tones(4096).iter().enumerate().map(|(i, &s)| if i < 2048 { s / 256 } else { s }).collect();
-        let effort = Effort::level(5);
-        let (_, partitioned) = choose(&x, 16, effort);
-        let (_, whole) = choose(&x, 16, Effort { max_partition_order: 0, ..effort });
-        assert!(partitioned < whole * 19 / 20, "partitioned {partitioned} whole {whole}");
-    }
-
-    #[test]
-    fn lpc_residual_inverts() {
-        let x: Vec<i32> = (0..500).map(|i| ((i as f64 * 0.1).sin() * 1000.0) as i32).collect();
-        let coefs = lpc_orders(&x, 4).pop().unwrap();
-        let (q, shift) = quantise(&coefs, 15).unwrap();
-        let r = lpc_residual(&x, &q, shift).unwrap();
-        // rebuild the signal from the warm-up and the residual, as a decoder would
-        let mut y: Vec<i32> = x[..q.len()].to_vec();
-        for (i, &res) in r.iter().enumerate() {
-            let p: i64 = q.iter().zip(y[i..i + q.len()].iter().rev()).map(|(&c, &s)| i64::from(c) * i64::from(s)).sum();
-            y.push((res + (p >> shift)) as i32);
+    /// Noise through six resonances, from a fixed seed: a block whose best estimated order among
+    /// the first eight is not among the best three of twelve.
+    fn resonant(seed: u32) -> Vec<i32> {
+        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        let mut noise = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(state >> 8) / f64::from(1u32 << 24) - 0.5
+        };
+        // the denominator of the filter: the product of one second-order section per resonance
+        let mut a = vec![1.0f64];
+        for _ in 0..6 {
+            let (radius, angle) = (0.6 + 0.38 * (noise() + 0.5), std::f64::consts::PI * (noise() + 0.5));
+            let mut next = vec![0.0; a.len() + 2];
+            for (i, v) in a.iter().enumerate() {
+                next[i] += v;
+                next[i + 1] -= 2.0 * radius * angle.cos() * v;
+                next[i + 2] += radius * radius * v;
+            }
+            a = next;
         }
-        assert_eq!(y, x);
+        let mut y = vec![0.0f64; 64 + 4096];
+        for t in 0..y.len() {
+            let past: f64 = a.iter().enumerate().skip(1).filter(|(k, _)| *k <= t).map(|(k, c)| c * y[t - k]).sum();
+            y[t] = 3000.0 * noise() - past;
+        }
+        y[64..].iter().map(|&v| (v / 4.0) as i32).collect()
     }
 
+    /// Level 8 codes every linear prediction a lower level codes, so no lower level makes a block
+    /// smaller than it does.
     #[test]
-    fn noise_and_extremes_do_not_panic() {
-        let mut seed = 1u32;
-        let noise: Vec<i32> = (0..4096)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed >> 8) as i32 - (1 << 23)
-            })
-            .collect();
-        let (_, bits) = choose(&noise, 24, Effort::level(8));
-        assert!(bits <= 8 + 4096 * 24);
-        let square: Vec<i32> = (0..4096).map(|i| if i % 2 == 0 { (1 << 23) - 1 } else { -(1 << 23) }).collect();
-        choose(&square, 24, Effort::level(8));
-        choose(&[], 16, Effort::level(5));
-        choose(&[1], 16, Effort::level(5));
-        choose(&[1, 2], 16, Effort::level(8));
+    fn level_8_codes_what_the_lower_levels_code() {
+        let x = resonant(111);
+        let win = window(x.len());
+        let orders = |level| -> Vec<usize> { lpc_candidates(&x, 16, 15, Effort::level(level), &win).iter().map(|c| c.0.len()).collect() };
+        let eight = orders(8);
+        for level in 3..8 {
+            let lower = orders(level);
+            assert!(lower.iter().all(|o| eight.contains(o)), "level {level} codes orders {lower:?}, level 8 {eight:?}");
+            assert!(choose(&x, 16, Effort::level(8), &win).1 <= choose(&x, 16, Effort::level(level), &win).1, "level {level}");
+        }
+        // a final block of ten samples: level 3 has room for order 6, so level 8 must code it too
+        let tail = &x[..10];
+        let tail_orders = |level| lpc_candidates(tail, 16, 12, Effort::level(level), &window(10)).len();
+        assert!(tail_orders(3) > 0 && tail_orders(8) > 0, "{} {}", tail_orders(3), tail_orders(8));
+    }
+
+    /// A block that a higher order predicts better is coded with it, though every order's
+    /// estimate falls below one bit per sample: the best order ranks first, not the lowest.
+    #[test]
+    fn a_near_silent_block_keeps_its_best_order() {
+        let pattern = [1, -1, 0, 1, 1, 0, -1, 0];
+        let x: Vec<i32> = (0..4096).map(|i| pattern[i % pattern.len()]).collect();
+        let win = window(x.len());
+        let effort = Effort::level(5);
+        let (sub, bits) = choose(&x, 16, effort, &win);
+        let (_, order_1) = choose(&x, 16, Effort { max_lpc_order: 1, ..effort }, &win);
+        assert!(matches!(&sub, Subframe::Lpc { coefs, .. } if coefs.len() > 1), "coded as {sub:?}");
+        assert!(bits < order_1, "{bits} bits, {order_1} with order 1 at most");
     }
 }

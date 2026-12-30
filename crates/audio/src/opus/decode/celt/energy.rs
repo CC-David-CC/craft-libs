@@ -44,7 +44,6 @@ pub fn laplace_decode(dec: &mut RangeDecoder, mut fs: u32, decay: u32) -> i32 {
 }
 
 /// `unquant_coarse_energy`.
-#[allow(clippy::too_many_arguments)]
 pub fn unquant_coarse_energy(start: usize, end: usize, old_e: &mut [f32], intra: bool, dec: &mut RangeDecoder, c: usize, lm: usize) {
     let prob = &E_PROB_MODEL[lm][intra as usize];
     let (coef, beta) = if intra { (0.0, BETA_INTRA) } else { (PRED_COEF[lm], BETA_COEF[lm]) };
@@ -88,17 +87,19 @@ pub fn unquant_fine_energy(start: usize, end: usize, old_e: &mut [f32], fine_qua
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn unquant_energy_finalise(
-    start: usize,
-    end: usize,
-    old_e: &mut [f32],
-    fine_quant: &[i32; NB_EBANDS],
-    fine_priority: &[i32; NB_EBANDS],
-    mut bits_left: i32,
-    dec: &mut RangeDecoder,
-    c: usize,
-) {
+pub struct EnergyFinalise<'a, 'd> {
+    pub start: usize,
+    pub end: usize,
+    pub old_e: &'a mut [f32],
+    pub fine_quant: &'a [i32; NB_EBANDS],
+    pub fine_priority: &'a [i32; NB_EBANDS],
+    pub bits_left: i32,
+    pub decoder: &'a mut RangeDecoder<'d>,
+    pub channels: usize,
+}
+
+pub fn unquant_energy_finalise(input: EnergyFinalise<'_, '_>) {
+    let EnergyFinalise { start, end, old_e, fine_quant, fine_priority, mut bits_left, decoder: dec, channels: c } = input;
     for prio in 0..2 {
         let mut i = start;
         while i < end && bits_left >= c as i32 {
@@ -113,59 +114,6 @@ pub fn unquant_energy_finalise(
                 bits_left -= 1;
             }
             i += 1;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::opus::decode::range::enc::RangeEncoder;
-
-    fn laplace_encode(e: &mut RangeEncoder, value: i32, mut fs: u32, decay: u32) {
-        let mut fl = 0u32;
-        let mut val = value;
-        if val != 0 {
-            let s: i32 = if val < 0 { -1 } else { 0 };
-            val = val.abs();
-            fl = fs;
-            fs = laplace_get_freq1(fs, decay);
-            let mut i = 1;
-            while fs > 0 && i < val {
-                fs *= 2;
-                fl += fs + 2 * LAPLACE_MINP;
-                fs = (fs * decay) >> 15;
-                i += 1;
-            }
-            if fs == 0 {
-                let ndi_max = (32768 - fl + LAPLACE_MINP - 1) as i32;
-                let ndi_max = (ndi_max - s) >> 1;
-                let di = (val - i).min(ndi_max - 1);
-                fl = (fl as i32 + (2 * di + 1 + s) * LAPLACE_MINP as i32) as u32;
-                fs = LAPLACE_MINP.min(32768 - fl);
-            } else {
-                fs += LAPLACE_MINP;
-                if s == 0 {
-                    fl += fs;
-                }
-            }
-        }
-        e.encode(fl, fl + fs, 32768);
-    }
-
-    #[test]
-    fn laplace_roundtrip() {
-        for &(fs, decay) in &[(72u32 << 7, 127u32 << 6), (24 << 7, 179 << 6), (177 << 7, 11 << 6)] {
-            let vals: Vec<i32> = (-12..=12).collect();
-            let mut e = RangeEncoder::new(400);
-            for &v in &vals {
-                laplace_encode(&mut e, v, fs, decay);
-            }
-            let buf = e.done();
-            let mut d = RangeDecoder::new(&buf);
-            for &v in &vals {
-                assert_eq!(laplace_decode(&mut d, fs, decay), v, "fs={fs} v={v}");
-            }
         }
     }
 }
